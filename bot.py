@@ -1407,6 +1407,62 @@ async def cmd_elon(message: types.Message, command: CommandObject):
   )
 
 
+@dp.message(Command("guruh_elon"), F.chat.type == "private")
+async def cmd_guruh_elon(message: types.Message, command: CommandObject):
+  """Faqat ADMIN_ID uchun: faqat bitta ko'rsatilgan guruhga e'lon yuboradi."""
+  if not ADMIN_ID or not message.from_user or message.from_user.id != ADMIN_ID:
+    return
+
+  raw_args = (command.args or "").strip()
+  parts = raw_args.split(maxsplit=1)
+  if not parts:
+    await message.answer(
+        "📢 <b>Bitta guruhga e'lon yuborish qoidasi:</b>\n\n"
+        "• Matn bilan: <code>/guruh_elon -1001234567890 E'lon matni</code>\n"
+        "• Yoki xabar/rasm/videoga <b>reply</b> qilib: <code>/guruh_elon -1001234567890</code>",
+        parse_mode=ParseMode.HTML,
+    )
+    return
+
+  try:
+    target_cid = int(parts[0])
+  except ValueError:
+    await message.answer(
+        "Guruh ID noto'g'ri formatda (masalan: <code>-1001234567890</code>).",
+        parse_mode=ParseMode.HTML,
+    )
+    return
+
+  text_arg = parts[1].strip() if len(parts) > 1 else ""
+  reply_msg = message.reply_to_message
+
+  if not reply_msg and not text_arg:
+    await message.answer(
+        "E'lon matnini yozing yoki biror xabar/rasm/videoga <b>reply</b> qiling.",
+        parse_mode=ParseMode.HTML,
+    )
+    return
+
+  try:
+    if reply_msg:
+      await bot.copy_message(
+          chat_id=target_cid,
+          from_chat_id=reply_msg.chat.id,
+          message_id=reply_msg.message_id,
+      )
+    else:
+      await bot.send_message(chat_id=target_cid, text=text_arg)
+    await message.answer(
+        f"✅ E'lon faqat <code>{target_cid}</code> guruhiga yuborildi.",
+        parse_mode=ParseMode.HTML,
+    )
+  except Exception as exc:
+    await message.answer(
+        f"❌ Yuborib bo'lmadi: <code>{html.escape(str(exc))}</code>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 @dp.message(Command("chiq"))
 async def cmd_chiq(message: types.Message, command: CommandObject):
   if not ADMIN_ID or not message.from_user or message.from_user.id != ADMIN_ID:
