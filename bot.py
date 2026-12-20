@@ -36,6 +36,12 @@ TEMP_ACCESS_FILE = "chats_access.tmp"
 GLOBAL_EXCLUDED_FILE = "global_excluded.json"
 TEMP_GLOBAL_EXCLUDED_FILE = "global_excluded.tmp"
 
+BLACKLIST_FILE = "blacklisted_chats.json"
+TEMP_BLACKLIST_FILE = "blacklisted_chats.tmp"
+BLACKLIST_NOTICE_TEXT = (
+    "Guruhingiz Diniy Viktorina Bot'ning qora ro'yxatiga kiritildi"
+)
+
 TASHKENT_TZ = timezone(timedelta(hours=5))
 
 db_pool = None
@@ -44,6 +50,7 @@ chat_access = {}
 pending_receipts = {}
 pending_buyers = {}
 global_excluded_users: set[int] = set()
+blacklisted_chats: set[int] = set()
 
 TARIFFS = {
     "15d": {"label": "15 kunga", "days": 15, "price": "12 000 so'm", "price_num": 12000, "is_monthly": True},
@@ -1163,6 +1170,121 @@ async def is_user_admin(message: types.Message) -> bool:
     return False
 
 
+def load_blacklist_from_json() -> set[int]:
+  if not os.path.exists(BLACKLIST_FILE):
+    return set()
+  try:
+    with open(BLACKLIST_FILE, "r", encoding="utf-8") as f:
+      raw = json.load(f)
+    if not isinstance(raw, list):
+      return set()
+    return {int(x) for x in raw if int(x) != 0}
+  except (json.JSONDecodeError, OSError, ValueError, TypeError):
+    return set()
+
+
+def save_blacklist_to_json() -> None:
+  serializable = sorted(int(cid) for cid in blacklisted_chats if int(cid) != 0)
+  try:
+    with open(TEMP_BLACKLIST_FILE, "w", encoding="utf-8") as f:
+      json.dump(serializable, f, ensure_ascii=False, indent=2)
+      f.flush()
+      os.fsync(f.fileno())
+    os.replace(TEMP_BLACKLIST_FILE, BLACKLIST_FILE)
+  except OSError:
+    pass
+
+
+async def init_blacklist_table() -> None:
+  if not db_pool:
+    return
+  try:
+    async with db_pool.acquire() as conn:
+      await conn.execute("""
+          CREATE TABLE IF NOT EXISTS blacklisted_chats (
+              chat_id BIGINT PRIMARY KEY
+          );
+      """)
+  except Exception as exc:
+    print(f"DB ERROR in init_blacklist_table: {exc}")
+
+
+async def load_blacklist_async() -> set[int]:
+  json_ids = load_blacklist_from_json()
+  if not db_pool:
+    return json_ids
+  try:
+    async with db_pool.acquire() as conn:
+      rows = await conn.fetch("SELECT chat_id FROM blacklisted_chats")
+    db_ids = {int(r["chat_id"]) for r in rows if int(r["chat_id"]) != 0}
+    for cid in json_ids:
+      if cid not in db_ids:
+        db_ids.add(cid)
+        await set_blacklist_db(cid, True)
+    return db_ids
+  except Exception as exc:
+    print(f"DB ERROR in load_blacklist_async: {exc}")
+    return json_ids
+
+
+async def set_blacklist_db(chat_id: int, blocked: bool) -> None:
+  if not db_pool or chat_id == 0:
+    return
+  try:
+    async with db_pool.acquire() as conn:
+      if blocked:
+        await conn.execute(
+            """
+            INSERT INTO blacklisted_chats (chat_id)
+            VALUES ($1)
+            ON CONFLICT (chat_id) DO NOTHING
+            """,
+            chat_id,
+        )
+      else:
+        await conn.execute(
+            "DELETE FROM blacklisted_chats WHERE chat_id = $1",
+            chat_id,
+        )
+  except Exception as exc:
+    print(f"DB ERROR in set_blacklist_db: {exc}")
+
+
+async def add_blacklisted_chat(chat_id: int) -> None:
+  if chat_id == 0:
+    return
+  blacklisted_chats.add(chat_id)
+  save_blacklist_to_json()
+  await set_blacklist_db(chat_id, True)
+
+
+async def remove_blacklisted_chat(chat_id: int) -> None:
+  if chat_id == 0:
+    return
+  blacklisted_chats.discard(chat_id)
+  save_blacklist_to_json()
+  await set_blacklist_db(chat_id, False)
+
+
+async def send_notice_and_leave_blacklist(chat_id: int) -> tuple[bool, bool, str]:
+  notice_sent = False
+  try:
+    await bot.send_message(chat_id=chat_id, text=BLACKLIST_NOTICE_TEXT)
+    notice_sent = True
+  except Exception:
+    notice_sent = False
+
+  left_ok = False
+  leave_err = ""
+  try:
+    left_ok = bool(await bot.leave_chat(chat_id=chat_id))
+  except Exception as exc:
+    leave_err = str(exc)
+
+  await remove_chat_record(chat_id)
+  return notice_sent, left_ok, leave_err
+
+
 @dp.my_chat_member()
 async def on_my_chat_member(event: types.ChatMemberUpdated):
   """Bot guruhga qo'shilganda, chiqarilganda yoki nomi/username o'zgarganda saqlaydi."""
@@ -1170,6 +1292,9 @@ async def on_my_chat_member(event: types.ChatMemberUpdated):
     return
   new_status = event.new_chat_member.status
   in_group = new_status in {"member", "administrator", "creator"}
+  if event.chat.id in blacklisted_chats and in_group:
+    await send_notice_and_leave_blacklist(event.chat.id)
+    return
   if not in_group:
     await remove_chat_record(event.chat.id)
     return
@@ -1505,6 +1630,79 @@ async def cmd_chiq(message: types.Message, command: CommandObject):
         " ro'yxatidan o'chirildi.",
         parse_mode=ParseMode.HTML,
     )
+
+
+@dp.message(Command("qora_royxat"))
+async def cmd_qora_royxat(message: types.Message, command: CommandObject):
+  if not ADMIN_ID or not message.from_user or message.from_user.id != ADMIN_ID:
+    return
+
+  args = (command.args or "").strip().split()
+  if not args:
+    await message.answer(
+        "Foydalanish: <code>/qora_royxat &lt;chat_id&gt;</code>",
+        parse_mode=ParseMode.HTML,
+    )
+    return
+
+  try:
+    target_cid = int(args[0])
+  except ValueError:
+    await message.answer("Chat ID noto'g'ri formatda.")
+    return
+
+  await add_blacklisted_chat(target_cid)
+  notice_sent, left_ok, leave_err = await send_notice_and_leave_blacklist(
+      target_cid
+  )
+
+  notice_line = (
+      "📩 Guruhga xabar qoldirildi."
+      if notice_sent
+      else "⚠️ Guruhga xabar yuborib bo'lmadi."
+  )
+  if left_ok:
+    leave_line = "🚪 Bot guruhdan chiqdi va qora ro'yxatga kiritildi."
+  else:
+    err_note = f" ({html.escape(leave_err)})" if leave_err else ""
+    leave_line = (
+        f"⚠️ Guruhdan chiqishda xabar{err_note}, lekin"
+        f" <code>{target_cid}</code> qora ro'yxatga kiritildi."
+    )
+
+  await message.answer(
+      f"⛔ <code>{target_cid}</code>\n{notice_line}\n{leave_line}",
+      parse_mode=ParseMode.HTML,
+  )
+
+
+@dp.message(Command("qora_royxatdan_chiqar"))
+async def cmd_qora_royxatdan_chiqar(
+    message: types.Message, command: CommandObject
+):
+  if not ADMIN_ID or not message.from_user or message.from_user.id != ADMIN_ID:
+    return
+
+  args = (command.args or "").strip().split()
+  if not args:
+    await message.answer(
+        "Foydalanish:"
+        " <code>/qora_royxatdan_chiqar &lt;chat_id&gt;</code>",
+        parse_mode=ParseMode.HTML,
+    )
+    return
+
+  try:
+    target_cid = int(args[0])
+  except ValueError:
+    await message.answer("Chat ID noto'g'ri formatda.")
+    return
+
+  await remove_blacklisted_chat(target_cid)
+  await message.answer(
+      f"✅ <code>{target_cid}</code> qora ro'yxatdan chiqarildi.",
+      parse_mode=ParseMode.HTML,
+  )
 
 
 @dp.callback_query(F.data.startswith("back:"))
@@ -2762,12 +2960,13 @@ async def start_web_server():
 
 
 async def main():
-  global games, chat_access
+  global games, chat_access, global_excluded_users, blacklisted_chats
   await init_db()
-  global global_excluded_users
+  await init_blacklist_table()
   games = await load_state_async()
   chat_access = await load_access_async()
   global_excluded_users = await load_global_excluded_async()
+  blacklisted_chats = await load_blacklist_async()
   await start_web_server()
   asyncio.create_task(friday_promo_scheduler())
   await bot.delete_webhook(drop_pending_updates=True)
