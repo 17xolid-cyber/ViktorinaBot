@@ -3419,6 +3419,20 @@ ADMIN_APP_HTML = """<!doctype html>
     let OPEN_SETTINGS = {};
     let CURRENT_VIEW_LINK = "";
 
+    function showDenied(title, msg) {
+      const d = document.getElementById("denied");
+      d.innerHTML = `<h2>${escapeHtml(title)}</h2><p class="muted">${escapeHtml(msg)}</p>`;
+      d.style.display = "block";
+    }
+
+    window.addEventListener("error", (ev) => {
+      showDenied("⚠️ JS xatosi", (ev.message || "Noma'lum xato") + (ev.lineno ? ` (qator ${ev.lineno})` : ""));
+    });
+    window.addEventListener("unhandledrejection", (ev) => {
+      const reason = ev.reason && ev.reason.message ? ev.reason.message : String(ev.reason || "Promise xatosi");
+      showDenied("⚠️ Tarmoq/JS xatosi", reason);
+    });
+
     function toast(msg) {
       const el = document.getElementById("toast");
       el.textContent = msg;
@@ -3445,17 +3459,20 @@ ADMIN_APP_HTML = """<!doctype html>
     }
 
     async function loadOverview() {
+      if (!initData) {
+        showDenied("⛔ Ruxsat yo'q", "Telegram initData topilmadi. Panelni faqat admin akkauntidan Open tugmasi orqali oching.");
+        return;
+      }
       try {
         const res = await fetch("/api/admin/overview", {
           headers: { "X-Telegram-Init-Data": initData, "Content-Type": "application/json" }
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.ok) {
-          document.getElementById("denied").innerHTML =
-            `<h2>⛔ Ruxsat yo'q (${res.status})</h2><p class="muted">${escapeHtml(data.error || "initData tekshiruvdan o'tmadi")}</p>`;
-          document.getElementById("denied").style.display = "block";
+          showDenied(`⛔ Ruxsat yo'q (${res.status})`, data.error || "initData tekshiruvdan o'tmadi");
           return;
         }
+        document.getElementById("denied").style.display = "none";
         document.getElementById("app").style.display = "block";
         document.getElementById("sTotal").textContent = data.stats.total;
         document.getElementById("sActive").textContent = data.stats.active;
@@ -3463,9 +3480,7 @@ ADMIN_APP_HTML = """<!doctype html>
         GROUPS = data.groups || [];
         renderGroups();
       } catch (e) {
-        document.getElementById("denied").innerHTML =
-          `<h2>⚠️ Yuklash xatosi</h2><p class="muted">${escapeHtml(e.message || String(e))}</p>`;
-        document.getElementById("denied").style.display = "block";
+        showDenied("⚠️ Yuklash xatosi", e.message || String(e));
       }
     }
 
@@ -4210,6 +4225,7 @@ async def api_admin_ratings_top20(request: web.Request) -> web.Response:
 
 async def setup_admin_menu_button() -> None:
   if not ADMIN_ID or not PUBLIC_URL:
+    print(f"ADMIN MENU BUTTON SKIPPED: ADMIN_ID={ADMIN_ID}, PUBLIC_URL={PUBLIC_URL!r}")
     return
   try:
     await bot.set_chat_menu_button(
@@ -4219,7 +4235,7 @@ async def setup_admin_menu_button() -> None:
             web_app=WebAppInfo(url=f"{PUBLIC_URL}/admin-app"),
         ),
     )
-    print(f"ADMIN MENU BUTTON SET for {ADMIN_ID}")
+    print(f"ADMIN MENU BUTTON SET for {ADMIN_ID} -> {PUBLIC_URL}/admin-app")
   except Exception as exc:
     print(f"ADMIN MENU BUTTON ERROR: {exc}")
 
