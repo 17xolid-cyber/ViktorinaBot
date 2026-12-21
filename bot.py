@@ -32,16 +32,25 @@ PUBLIC_URL = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
-STATE_FILE = "games_state.json"
-TEMP_STATE_FILE = "games_state.tmp"
-ACCESS_FILE = "chats_access.json"
-TEMP_ACCESS_FILE = "chats_access.tmp"
+DATA_DIR = os.getenv("DATA_DIR", "").strip()
+if DATA_DIR:
+  os.makedirs(DATA_DIR, exist_ok=True)
 
-GLOBAL_EXCLUDED_FILE = "global_excluded.json"
-TEMP_GLOBAL_EXCLUDED_FILE = "global_excluded.tmp"
 
-BLACKLIST_FILE = "blacklisted_chats.json"
-TEMP_BLACKLIST_FILE = "blacklisted_chats.tmp"
+def _data_path(filename: str) -> str:
+  return os.path.join(DATA_DIR, filename) if DATA_DIR else filename
+
+
+STATE_FILE = _data_path("games_state.json")
+TEMP_STATE_FILE = _data_path("games_state.tmp")
+ACCESS_FILE = _data_path("chats_access.json")
+TEMP_ACCESS_FILE = _data_path("chats_access.tmp")
+
+GLOBAL_EXCLUDED_FILE = _data_path("global_excluded.json")
+TEMP_GLOBAL_EXCLUDED_FILE = _data_path("global_excluded.tmp")
+
+BLACKLIST_FILE = _data_path("blacklisted_chats.json")
+TEMP_BLACKLIST_FILE = _data_path("blacklisted_chats.tmp")
 BLACKLIST_NOTICE_TEXT = (
     "Guruhingiz Diniy Viktorina Bot'ning qora ro'yxatiga kiritildi"
 )
@@ -336,7 +345,7 @@ def _clean_db_url(url: str) -> str:
   return cleaned
 
 
-async def init_db() -> None:
+async def init_db(max_retries: int = 5, retry_delay: float = 2.0) -> None:
   global db_pool
   if not DATABASE_URL:
     print("DB WARNING: DATABASE_URL is empty")
@@ -346,40 +355,44 @@ async def init_db() -> None:
     return
 
   dsn = _clean_db_url(DATABASE_URL)
-  try:
-    db_pool = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=5)
-    async with db_pool.acquire() as conn:
-      await conn.execute("""
-          CREATE TABLE IF NOT EXISTS chat_access (
-              chat_id BIGINT PRIMARY KEY,
-              active BOOLEAN NOT NULL DEFAULT FALSE,
-              expires_at TIMESTAMPTZ NULL,
-              title TEXT NOT NULL DEFAULT '',
-              username TEXT NOT NULL DEFAULT '',
-              in_group BOOLEAN NOT NULL DEFAULT TRUE,
-              last_tariff_days INTEGER NULL
-          );
-      """)
-      await conn.execute("""
-          ALTER TABLE chat_access
-          ADD COLUMN IF NOT EXISTS last_tariff_days INTEGER NULL;
-      """)
-      await conn.execute("""
-          CREATE TABLE IF NOT EXISTS chat_games (
-              chat_id BIGINT PRIMARY KEY,
-              current_question JSONB NULL,
-              scores JSONB NOT NULL DEFAULT '{}'::jsonb
-          );
-      """)
-      await conn.execute("""
-          CREATE TABLE IF NOT EXISTS global_opt_in (
-              user_id BIGINT PRIMARY KEY
-          );
-      """)
-    print("DB CONNECTED")
-  except Exception as exc:
-    db_pool = None
-    print(f"DB ERROR in init_db: {exc}")
+  for attempt in range(1, max_retries + 1):
+    try:
+      db_pool = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=5)
+      async with db_pool.acquire() as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS chat_access (
+                chat_id BIGINT PRIMARY KEY,
+                active BOOLEAN NOT NULL DEFAULT FALSE,
+                expires_at TIMESTAMPTZ NULL,
+                title TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                in_group BOOLEAN NOT NULL DEFAULT TRUE,
+                last_tariff_days INTEGER NULL
+            );
+        """)
+        await conn.execute("""
+            ALTER TABLE chat_access
+            ADD COLUMN IF NOT EXISTS last_tariff_days INTEGER NULL;
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS chat_games (
+                chat_id BIGINT PRIMARY KEY,
+                current_question JSONB NULL,
+                scores JSONB NOT NULL DEFAULT '{}'::jsonb
+            );
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS global_opt_in (
+                user_id BIGINT PRIMARY KEY
+            );
+        """)
+      print(f"DB CONNECTED (attempt {attempt}/{max_retries})")
+      return
+    except Exception as exc:
+      db_pool = None
+      print(f"DB ERROR in init_db (attempt {attempt}/{max_retries}): {exc}")
+      if attempt < max_retries:
+        await asyncio.sleep(retry_delay * attempt)
 
 
 def _parse_iso_dt(value: str | None) -> datetime | None:
@@ -465,6 +478,21 @@ async def load_access_async() -> dict:
       if cid not in db_data:
         db_data[cid] = info
         await upsert_chat_access_db(cid, info)
+      else:
+        db_info = db_data[cid]
+        j_exp = _parse_iso_dt(info.get("expires_at"))
+        d_exp = _parse_iso_dt(db_info.get("expires_at"))
+        if info.get("active") and not db_info.get("active"):
+          db_info["active"] = True
+          if j_exp and (not d_exp or j_exp > d_exp):
+            db_info["expires_at"] = info.get("expires_at")
+        elif j_exp and d_exp and j_exp > d_exp:
+          db_info["expires_at"] = info.get("expires_at")
+        if not db_info.get("title") and info.get("title"):
+          db_info["title"] = info.get("title")
+        if db_info.get("last_tariff_days") is None and info.get("last_tariff_days") is not None:
+          db_info["last_tariff_days"] = info.get("last_tariff_days")
+        await upsert_chat_access_db(cid, db_info)
     return db_data
   except Exception as exc:
     print(f"DB ERROR in load_access_async: {exc}")
