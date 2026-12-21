@@ -60,8 +60,11 @@ TASHKENT_TZ = timezone(timedelta(hours=5))
 db_pool = None
 games = {}
 chat_access = {}
+RECEIPTS_FILE = _data_path("receipts_history.json")
+TEMP_RECEIPTS_FILE = _data_path("receipts_history.tmp")
 pending_receipts = {}
 pending_buyers = {}
+receipts_history: list[dict] = []
 global_excluded_users: set[int] = set()
 blacklisted_chats: set[int] = set()
 
@@ -343,6 +346,149 @@ def _clean_db_url(url: str) -> str:
   cleaned = re.sub(r"([?&])channel_binding=[^&]*(&|$)", r"\1", cleaned)
   cleaned = cleaned.rstrip("?&")
   return cleaned
+
+
+
+
+def load_receipts_from_json() -> list[dict]:
+  if not os.path.exists(RECEIPTS_FILE):
+    return []
+  try:
+    with open(RECEIPTS_FILE, "r", encoding="utf-8") as f:
+      raw = json.load(f)
+    return raw if isinstance(raw, list) else []
+  except (json.JSONDecodeError, OSError, ValueError):
+    return []
+
+
+def save_receipts_to_json() -> None:
+  try:
+    with open(TEMP_RECEIPTS_FILE, "w", encoding="utf-8") as f:
+      json.dump(receipts_history[-200:], f, ensure_ascii=False, indent=2)
+      f.flush()
+      os.fsync(f.fileno())
+    os.replace(TEMP_RECEIPTS_FILE, RECEIPTS_FILE)
+  except OSError:
+    pass
+
+
+async def init_receipts_table() -> None:
+  if not db_pool:
+    return
+  try:
+    async with db_pool.acquire() as conn:
+      await conn.execute("""
+          CREATE TABLE IF NOT EXISTS payment_receipts (
+              id BIGSERIAL PRIMARY KEY,
+              user_id BIGINT NOT NULL,
+              user_name TEXT NOT NULL DEFAULT '',
+              username TEXT NOT NULL DEFAULT '',
+              chat_id BIGINT NOT NULL DEFAULT 0,
+              tariff_text TEXT NOT NULL DEFAULT '',
+              days INTEGER NULL,
+              expiry_text TEXT NOT NULL DEFAULT '',
+              file_id TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'auto_approved',
+              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+      """)
+  except Exception as exc:
+    print(f"DB ERROR in init_receipts_table: {exc}")
+
+
+async def record_payment_receipt(
+    user_id: int,
+    buyer_data: dict,
+    chat_id: int,
+    tariff_text: str,
+    days: int | None,
+    expiry_text: str,
+    file_id: str,
+    status: str = "auto_approved",
+) -> dict:
+  now_str = datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d %H:%M")
+  item = {
+      "id": int(datetime.now(timezone.utc).timestamp() * 1000),
+      "user_id": int(user_id),
+      "user_name": str(buyer_data.get("name") or "Foydalanuvchi"),
+      "username": str(buyer_data.get("username") or "").strip().lstrip("@"),
+      "chat_id": int(chat_id),
+      "tariff_text": tariff_text,
+      "days": days,
+      "expiry_text": expiry_text,
+      "file_id": file_id,
+      "status": status,
+      "created_at": now_str,
+  }
+  receipts_history.insert(0, item)
+  del receipts_history[200:]
+  save_receipts_to_json()
+  if db_pool:
+    try:
+      async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO payment_receipts
+                (user_id, user_name, username, chat_id, tariff_text, days, expiry_text, file_id, status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            RETURNING id, created_at
+            """,
+            item["user_id"],
+            item["user_name"],
+            item["username"],
+            item["chat_id"],
+            item["tariff_text"],
+            item["days"],
+            item["expiry_text"],
+            item["file_id"],
+            item["status"],
+        )
+        if row:
+          item["id"] = int(row["id"])
+          item["created_at"] = row["created_at"].astimezone(TASHKENT_TZ).strftime("%Y-%m-%d %H:%M")
+          receipts_history[0] = item
+          save_receipts_to_json()
+    except Exception as exc:
+      print(f"DB ERROR in record_payment_receipt: {exc}")
+  return item
+
+
+async def load_receipts_async() -> list[dict]:
+  json_items = load_receipts_from_json()
+  if not db_pool:
+    return json_items
+  try:
+    async with db_pool.acquire() as conn:
+      rows = await conn.fetch(
+          """
+          SELECT id, user_id, user_name, username, chat_id, tariff_text, days,
+                 expiry_text, file_id, status, created_at
+          FROM payment_receipts
+          ORDER BY id DESC
+          LIMIT 200
+          """
+      )
+    db_items = []
+    for r in rows:
+      dt = r["created_at"]
+      created_str = dt.astimezone(TASHKENT_TZ).strftime("%Y-%m-%d %H:%M") if dt else ""
+      db_items.append({
+          "id": int(r["id"]),
+          "user_id": int(r["user_id"]),
+          "user_name": str(r["user_name"] or "Foydalanuvchi"),
+          "username": str(r["username"] or "").strip().lstrip("@"),
+          "chat_id": int(r["chat_id"]),
+          "tariff_text": str(r["tariff_text"] or ""),
+          "days": r["days"],
+          "expiry_text": str(r["expiry_text"] or ""),
+          "file_id": str(r["file_id"] or ""),
+          "status": str(r["status"] or "auto_approved"),
+          "created_at": created_str,
+      })
+    return db_items if db_items else json_items
+  except Exception as exc:
+    print(f"DB ERROR in load_receipts_async: {exc}")
+    return json_items
 
 
 async def init_db(max_retries: int = 5, retry_delay: float = 2.0) -> None:
@@ -2866,10 +3012,21 @@ async def handle_payment_photo(message: types.Message):
           f"Tarif: <b>{html.escape(tariff_text)}</b>\n\n"
           f"Uxlatish buyrug'i:\n<code>{sleep_cmd}</code>"
       )
+    photo_file_id = message.photo[-1].file_id
+    await record_payment_receipt(
+        user_id=message.from_user.id,
+        buyer_data=buyer_data,
+        chat_id=target_cid,
+        tariff_text=tariff_text,
+        days=days_val if (days_val is not None and days_val > 0) else None,
+        expiry_text=expiry_text,
+        file_id=photo_file_id,
+        status="auto_approved" if target_cid != 0 else "pending_id",
+    )
     try:
       await bot.send_photo(
           chat_id=ADMIN_ID,
-          photo=message.photo[-1].file_id,
+          photo=photo_file_id,
           caption=admin_caption,
           parse_mode=ParseMode.HTML,
       )
@@ -3072,16 +3229,22 @@ ADMIN_APP_HTML = """<!doctype html>
     .row { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
     .muted { color:var(--muted); font-size:12px; }
     input, textarea, select { width:100%; padding:9px 10px; border-radius:10px; border:1px solid var(--border); background:#0b1220; color:var(--text); margin-bottom:8px; font-size:14px; }
-    button { padding:7px 11px; border-radius:9px; border:none; cursor:pointer; font-size:12px; font-weight:600; }
+    button { padding:8px 12px; border-radius:9px; border:none; cursor:pointer; font-size:13px; font-weight:600; }
     .btn-ok { background:var(--accent); color:#052e16; }
     .btn-warn { background:var(--warn); color:#1f1300; }
     .btn-bad { background:var(--danger); color:#fff; }
     .btn-sec { background:#334155; color:#f8fafc; }
     .badge-on { color:#4ade80; font-weight:700; }
     .badge-off { color:#f87171; font-weight:700; }
+    .two-btns { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
+    .settings-box { margin-top:10px; padding-top:10px; border-top:1px solid var(--border); display:flex; flex-direction:column; gap:8px; }
+    .modal-backdrop { position:fixed; inset:0; background:rgba(2,6,23,0.78); display:none; align-items:center; justify-content:center; padding:16px; z-index:120; }
+    .modal-card { width:100%; max-width:420px; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:14px; }
+    .link-box { background:#0b1220; border:1px solid var(--border); border-radius:10px; padding:10px; word-break:break-all; font-size:13px; margin:8px 0 10px; }
+    .modal-actions { display:flex; flex-direction:column; gap:8px; }
     #denied { display:none; padding:24px; text-align:center; }
     #app { display:none; }
-    .toast { position:fixed; bottom:14px; left:14px; right:14px; background:#020617; border:1px solid var(--accent); padding:10px 12px; border-radius:10px; font-size:13px; display:none; z-index:99; }
+    .toast { position:fixed; bottom:14px; left:14px; right:14px; background:#020617; border:1px solid var(--accent); padding:10px 12px; border-radius:10px; font-size:13px; display:none; z-index:150; }
   </style>
 </head>
 <body>
@@ -3103,6 +3266,7 @@ ADMIN_APP_HTML = """<!doctype html>
 
     <div class="tabs">
       <button class="tab active" onclick="showTab('groups',this)">Guruhlar</button>
+      <button class="tab" onclick="showTab('receipts',this)">Cheklar</button>
       <button class="tab" onclick="showTab('broadcast',this)">E'lon</button>
       <button class="tab" onclick="showTab('blacklist',this)">Qora ro'yxat</button>
       <button class="tab" onclick="showTab('ratings',this)">Reyting</button>
@@ -3111,6 +3275,10 @@ ADMIN_APP_HTML = """<!doctype html>
     <div id="tab-groups">
       <input id="searchInput" placeholder="Guruh nomi yoki ID bo'yicha qidirish..." oninput="renderGroups()" />
       <div id="groupsList"></div>
+    </div>
+
+    <div id="tab-receipts" style="display:none;">
+      <div id="receiptsList"></div>
     </div>
 
     <div id="tab-broadcast" style="display:none;">
@@ -3152,6 +3320,48 @@ ADMIN_APP_HTML = """<!doctype html>
           <button class="btn-bad" onclick="excludeGlobal()">Chiqarish</button>
           <button class="btn-ok" onclick="includeGlobal()">Qo'shish</button>
         </div>
+        <div class="row" style="margin-top:8px;">
+          <button class="btn-sec" onclick="loadExcludedList()">📋 Chiqarilganlar ro'yxati</button>
+          <button class="btn-sec" onclick="loadGlobalTop20()">🏆 Umumiy TOP-20</button>
+        </div>
+        <div id="excludedList" class="muted" style="margin-top:8px;white-space:pre-wrap;"></div>
+      </div>
+      <div class="card">
+        <div class="muted" style="margin-bottom:6px;">Qo'lda faollashtirish / Holat tekshirish (/faollashtir, /holat)</div>
+        <div class="row">
+          <input id="manualCid" placeholder="Guruh ID (-100...)" style="margin:0;flex:1;" />
+          <input id="manualDays" placeholder="Kun (bo'sh = cheksiz)" style="margin:0;width:120px;" />
+        </div>
+        <div class="two-btns">
+          <button class="btn-ok" onclick="manualActivate()">⚡ Faollashtirish</button>
+          <button class="btn-sec" onclick="manualStatus()">ℹ️ Holat</button>
+        </div>
+        <div id="manualStatusResult" class="muted" style="margin-top:8px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="receiptModal" onclick="if(event.target===this)closeReceiptModal()">
+    <div class="modal-card">
+      <div class="row">
+        <b id="receiptModalTitle">Chek rasmi</b>
+        <button class="btn-sec" onclick="closeReceiptModal()">✕</button>
+      </div>
+      <img id="receiptModalImg" src="" alt="Chek" style="width:100%;max-height:70vh;object-fit:contain;border-radius:10px;margin-top:10px;background:#0b1220;" />
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="viewModal" onclick="if(event.target===this)closeViewModal()">
+    <div class="modal-card">
+      <div class="row">
+        <b id="viewTitle">Guruh havolasi</b>
+        <button class="btn-sec" onclick="closeViewModal()">✕</button>
+      </div>
+      <div class="muted" id="viewMeta" style="margin-top:4px;"></div>
+      <div class="link-box" id="viewLinkText">Yuklanmoqda...</div>
+      <div class="modal-actions">
+        <button class="btn-ok" onclick="copyCurrentLink()">📋 Nusxa olish</button>
+        <button class="btn-sec" onclick="enterCurrentGroup()">➡️ Kirish</button>
       </div>
     </div>
   </div>
@@ -3163,6 +3373,8 @@ ADMIN_APP_HTML = """<!doctype html>
     if (tg) { tg.ready(); tg.expand(); }
     const initData = tg ? (tg.initData || "") : "";
     let GROUPS = [];
+    let OPEN_SETTINGS = {};
+    let CURRENT_VIEW_LINK = "";
 
     function toast(msg) {
       const el = document.getElementById("toast");
@@ -3179,12 +3391,13 @@ ADMIN_APP_HTML = """<!doctype html>
     }
 
     function showTab(name, btn) {
-      ["groups","broadcast","blacklist","ratings"].forEach(t => {
+      ["groups","receipts","broadcast","blacklist","ratings"].forEach(t => {
         document.getElementById("tab-" + t).style.display = (t === name) ? "block" : "none";
       });
       document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
       if (btn) btn.classList.add("active");
       if (name === "groups") loadOverview();
+      if (name === "receipts") loadReceipts();
       if (name === "blacklist") loadBlacklist();
     }
 
@@ -3202,37 +3415,113 @@ ADMIN_APP_HTML = """<!doctype html>
       renderGroups();
     }
 
+    function toggleSettings(chat_id) {
+      OPEN_SETTINGS[chat_id] = !OPEN_SETTINGS[chat_id];
+      renderGroups();
+    }
+
+    function computeDaysFromInput(rawVal) {
+      const val = (rawVal || "").trim();
+      if (!val) return null;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+        const target = new Date(val + "T23:59:59");
+        const now = new Date();
+        const diffDays = Math.ceil((target - now) / (1000 * 60 * 60 * 24));
+        return diffDays > 0 ? diffDays : 0;
+      }
+      const num = Number(val);
+      return Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
+    }
+
+    async function applyCustomExpiry(chat_id) {
+      const inp = document.getElementById("expInput_" + chat_id);
+      const raw = inp ? inp.value : "";
+      const days = computeDaysFromInput(raw);
+      if (days === null || days <= 0) {
+        return toast("Kun soni (masalan 45) yoki sana (YYYY-MM-DD) kiriting");
+      }
+      await activateGroup(chat_id, days);
+    }
+
+    async function openViewModal(chat_id, title) {
+      CURRENT_VIEW_LINK = "";
+      document.getElementById("viewTitle").textContent = title || ("Guruh " + chat_id);
+      document.getElementById("viewMeta").textContent = "ID: " + chat_id;
+      document.getElementById("viewLinkText").textContent = "Havola yuklanmoqda...";
+      document.getElementById("viewModal").style.display = "flex";
+      const r = await api("/api/admin/group-link?chat_id=" + encodeURIComponent(chat_id));
+      if (r && r.ok && r.link) {
+        CURRENT_VIEW_LINK = r.link;
+        document.getElementById("viewLinkText").textContent = r.link;
+      } else {
+        document.getElementById("viewLinkText").textContent = "Yopiq guruh (havola olish uchun botga admin huquqi bering)";
+      }
+    }
+
+    function closeViewModal() {
+      document.getElementById("viewModal").style.display = "none";
+    }
+
+    async function copyCurrentLink() {
+      if (!CURRENT_VIEW_LINK) return toast("Nusxalanadigan havola yo'q");
+      try {
+        await navigator.clipboard.writeText(CURRENT_VIEW_LINK);
+        toast("Havola nusxalandi");
+      } catch (e) {
+        toast("Nusxa olib bo'lmadi");
+      }
+    }
+
+    function enterCurrentGroup() {
+      if (!CURRENT_VIEW_LINK) return toast("Kirish uchun havola yo'q");
+      if (tg && tg.openTelegramLink && CURRENT_VIEW_LINK.includes("t.me/")) {
+        tg.openTelegramLink(CURRENT_VIEW_LINK);
+      } else {
+        window.open(CURRENT_VIEW_LINK, "_blank");
+      }
+    }
+
     function renderGroups() {
       const q = (document.getElementById("searchInput").value || "").toLowerCase();
       const box = document.getElementById("groupsList");
       const filtered = GROUPS.filter(g => String(g.chat_id).includes(q) || (g.title || "").toLowerCase().includes(q));
       if (!filtered.length) { box.innerHTML = "<div class='card muted'>Guruh topilmadi.</div>"; return; }
-      box.innerHTML = filtered.map(g => `
+      box.innerHTML = filtered.map(g => {
+        const isOpen = !!OPEN_SETTINGS[g.chat_id];
+        return `
         <div class="card">
-          <div class="row">
-            <div>
-              <b>${escapeHtml(g.title || ("Guruh " + g.chat_id))}</b>
-              <div class="muted">ID: ${g.chat_id} • <span class="${g.active ? 'badge-on' : 'badge-off'}">${g.active ? "Uyg'oq" : "Uxlayabdi"}</span> • ${escapeHtml(g.expiry || "")}</div>
+          <div>
+            <b>${escapeHtml(g.title || ("Guruh " + g.chat_id))}</b>
+            <div class="muted">ID: ${g.chat_id} • <span class="${g.active ? 'badge-on' : 'badge-off'}">${g.active ? "Uyg'oq" : "Uxlayabdi"}</span> • ${escapeHtml(g.expiry || "")}</div>
+          </div>
+          <div class="two-btns">
+            <button class="btn-sec" onclick="openViewModal(${g.chat_id}, '${escapeJs(g.title || ("Guruh " + g.chat_id))}')">👁 Ko'rish</button>
+            <button class="btn-ok" onclick="toggleSettings(${g.chat_id})">⚙️ Sozlamalar</button>
+          </div>
+          ${isOpen ? `
+            <div class="settings-box">
+              <input id="expInput_${g.chat_id}" placeholder="Kun (masalan 45) yoki sana (2026-05-01)" />
+              <button class="btn-ok" onclick="applyCustomExpiry(${g.chat_id})">📅 Muddat o'rnatish</button>
+              <button class="btn-warn" onclick="sleepGroup(${g.chat_id})">😴 Uxlatish</button>
+              <button class="btn-sec" onclick="leaveGroup(${g.chat_id})">🚪 Chiqish</button>
+              <button class="btn-bad" onclick="blacklistGroup(${g.chat_id})">⛔ Qora ro'yxat</button>
             </div>
-          </div>
-          <div class="row" style="margin-top:8px;">
-            <button class="btn-ok" onclick="activateGroup(${g.chat_id}, 15)">+15 kun</button>
-            <button class="btn-ok" onclick="activateGroup(${g.chat_id}, 30)">+30 kun</button>
-            <button class="btn-warn" onclick="sleepGroup(${g.chat_id})">Uxlatish</button>
-            <button class="btn-sec" onclick="leaveGroup(${g.chat_id})">Chiqish</button>
-            <button class="btn-bad" onclick="blacklistGroup(${g.chat_id})">Qora ro'yxat</button>
-          </div>
+          ` : ""}
         </div>
-      `).join("");
+      `;
+      }).join("");
     }
 
     function escapeHtml(s) {
       return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
     }
+    function escapeJs(s) {
+      return String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    }
 
     async function activateGroup(chat_id, days) {
       const r = await api("/api/admin/activate", "POST", { chat_id, days });
-      toast(r.ok ? "Faollashtirildi" : (r.error || "Xato"));
+      toast(r.ok ? "Muddat o'rnatildi" : (r.error || "Xato"));
       loadOverview();
     }
     async function sleepGroup(chat_id) {
@@ -3309,11 +3598,120 @@ ADMIN_APP_HTML = """<!doctype html>
       toast(r.ok ? "Umumiyga qo'shildi" : (r.error || "Xato"));
     }
 
+
+    let RECEIPTS = [];
+    async function loadReceipts() {
+      const r = await api("/api/admin/receipts");
+      const box = document.getElementById("receiptsList");
+      if (!r || !r.ok) { box.innerHTML = "<div class='card muted'>Cheklarni yuklab bo'lmadi.</div>"; return; }
+      RECEIPTS = r.items || [];
+      if (!RECEIPTS.length) { box.innerHTML = "<div class='card muted'>Hozircha cheklar yo'q.</div>"; return; }
+      box.innerHTML = RECEIPTS.map(item => {
+        const uname = item.username ? (" @" + item.username) : "";
+        const statusText = item.status === "disabled" ? "Uxlatilgan" : (item.status === "pending_id" ? "ID kutilmoqda" : "Faollashtirilgan");
+        return `
+        <div class="card">
+          <div class="row">
+            <b>${escapeHtml(item.user_name)}${escapeHtml(uname)}</b>
+            <span class="muted">${escapeHtml(item.created_at || "")}</span>
+          </div>
+          <div class="muted" style="margin-top:4px;">User ID: ${item.user_id} • Guruh ID: ${item.chat_id}</div>
+          <div class="muted">Tarif: ${escapeHtml(item.tariff_text || "-")} • Muddat: ${escapeHtml(item.expiry_text || "-")} • Holat: ${statusText}</div>
+          <div class="two-btns">
+            <button class="btn-sec" onclick="openReceiptPhoto(${item.id})">🖼 Chekni ko'rish</button>
+            ${item.chat_id ? `<button class="btn-bad" onclick="disableReceiptGroup(${item.id}, ${item.chat_id})">😴 Uxlatish</button>` : `<button class="btn-ok" onclick="toast('Guruh ID yo\'q')">ID yo'q</button>`}
+          </div>
+          ${item.chat_id ? `
+          <div class="row" style="margin-top:8px;">
+            <input id="recDays_${item.id}" value="${item.days || 30}" placeholder="Kun (0 = cheksiz)" style="margin:0;flex:1;" />
+            <button class="btn-ok" onclick="approveReceiptManual(${item.id}, ${item.chat_id}, ${item.user_id})">✅ Tasdiqlash</button>
+          </div>` : `
+          <div class="row" style="margin-top:8px;">
+            <input id="recCid_${item.id}" placeholder="Guruh ID (-100...)" style="margin:0;flex:1;" />
+            <input id="recDays_${item.id}" value="${item.days || 30}" placeholder="Kun" style="margin:0;width:88px;" />
+            <button class="btn-ok" onclick="approveReceiptManual(${item.id}, 0, ${item.user_id})">✅ Tasdiqlash</button>
+          </div>`}
+        </div>
+      `;
+      }).join("");
+    }
+    async function openReceiptPhoto(receiptId) {
+      const r = await api("/api/admin/receipt-photo?id=" + encodeURIComponent(receiptId));
+      if (!r || !r.ok || !r.image_url) return toast(r.error || "Rasm topilmadi");
+      document.getElementById("receiptModalTitle").textContent = "Chek #" + receiptId;
+      document.getElementById("receiptModalImg").src = r.image_url;
+      document.getElementById("receiptModal").style.display = "flex";
+    }
+    function closeReceiptModal() {
+      document.getElementById("receiptModal").style.display = "none";
+      document.getElementById("receiptModalImg").src = "";
+    }
+    async function disableReceiptGroup(receiptId, chat_id) {
+      const r = await api("/api/admin/receipts/disable", "POST", { id: receiptId, chat_id });
+      toast(r.ok ? "Guruh uxlatildi" : (r.error || "Xato"));
+      loadReceipts();
+      loadOverview();
+    }
+    async function approveReceiptManual(receiptId, defaultCid, buyerId) {
+      let cid = Number(defaultCid || 0);
+      if (!cid) {
+        const cidInp = document.getElementById("recCid_" + receiptId);
+        cid = Number(cidInp ? cidInp.value : 0);
+      }
+      if (!cid) return toast("Guruh ID kiriting");
+      const daysInp = document.getElementById("recDays_" + receiptId);
+      const rawDays = (daysInp ? daysInp.value : "0").trim();
+      const days = rawDays === "" ? null : Number(rawDays);
+      if (days !== null && (!Number.isFinite(days) || days < 0)) {
+        return toast("Muddat 0 (cheksiz) yoki musbat son bo'lsin");
+      }
+      const r = await api("/api/admin/receipts/approve", "POST", {
+        id: receiptId,
+        chat_id: cid,
+        days: days,
+        buyer_id: buyerId || 0,
+      });
+      toast(r.ok ? "Tasdiqlandi va uyg'otildi" : (r.error || "Xato"));
+      loadReceipts();
+      loadOverview();
+    }
+    async function loadExcludedList() {
+      const r = await api("/api/admin/ratings/excluded");
+      const box = document.getElementById("excludedList");
+      if (!r || !r.ok) return toast("Yuklab bo'lmadi");
+      const items = r.items || [];
+      box.textContent = items.length ? items.map(x => `${x.name} (${x.user_id})`).join("\n") : "Chiqarilganlar yo'q.";
+    }
+    async function loadGlobalTop20() {
+      const r = await api("/api/admin/ratings/top20");
+      const box = document.getElementById("ratingResult");
+      if (!r || !r.ok) return toast("Yuklab bo'lmadi");
+      const items = r.items || [];
+      box.textContent = items.length ? items.map((x, i) => `${i+1}. ${x.name} — ${x.score} ball`).join("\n") : "Ballar yo'q.";
+    }
+    async function manualActivate() {
+      const chat_id = Number(document.getElementById("manualCid").value);
+      const rawDays = (document.getElementById("manualDays").value || "").trim();
+      if (!chat_id) return toast("Guruh ID kiriting");
+      const days = rawDays === "" ? null : Number(rawDays);
+      const r = await api("/api/admin/activate", "POST", { chat_id, days });
+      toast(r.ok ? "Faollashtirildi" : (r.error || "Xato"));
+      loadOverview();
+    }
+    async function manualStatus() {
+      const chat_id = Number(document.getElementById("manualCid").value);
+      if (!chat_id) return toast("Guruh ID kiriting");
+      const r = await api("/api/admin/group-status?chat_id=" + encodeURIComponent(chat_id));
+      const box = document.getElementById("manualStatusResult");
+      if (!r || !r.ok) return toast("Xato");
+      box.textContent = `Holat: ${r.active ? "Uyg'oq" : "Uxlayabdi"} • Muddat: ${r.expiry}`;
+    }
+
     async function restartPanel() {
       const btn = document.getElementById("restartBtn");
       if (btn) { btn.disabled = true; btn.textContent = "⏳..."; }
       try {
-        await Promise.all([loadOverview(), loadBlacklist()]);
+        await Promise.all([loadOverview(), loadReceipts(), loadBlacklist()]);
         const q = (document.getElementById("ratingQuery").value || "").trim();
         if (q) await checkRating();
         toast("Ma'lumotlar yangilandi");
@@ -3329,7 +3727,6 @@ ADMIN_APP_HTML = """<!doctype html>
 </body>
 </html>
 """
-
 
 async def mini_app_page(request: web.Request) -> web.Response:
   return web.Response(text=ADMIN_APP_HTML, content_type="text/html")
@@ -3350,10 +3747,12 @@ async def api_admin_overview(request: web.Request) -> web.Response:
     active = await is_group_active(cid)
     if active:
       active_cnt += 1
+    uname = str(info.get("username") or "").strip().lstrip("@")
     groups.append({
         "chat_id": cid,
         "title": str(info.get("title") or f"Guruh ({cid})"),
-        "username": str(info.get("username") or ""),
+        "username": uname,
+        "link": f"https://t.me/{uname}" if uname else "",
         "active": active,
         "in_group": bool(info.get("in_group", True)),
         "expiry": get_expiry_text(cid),
@@ -3547,6 +3946,214 @@ async def api_admin_ratings_include(request: web.Request) -> web.Response:
   return web.json_response({"ok": True})
 
 
+
+
+async def api_admin_group_link(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  try:
+    cid = int(request.query.get("chat_id") or "0")
+  except ValueError:
+    cid = 0
+  if cid == 0:
+    return web.json_response({"ok": False, "error": "Invalid chat_id"}, status=400)
+  live = await fetch_live_chat_info(cid)
+  link = ""
+  title = str(chat_access.get(cid, {}).get("title") or f"Guruh ({cid})")
+  if live:
+    title = live.get("title") or title
+    if live.get("username"):
+      link = f"https://t.me/{live['username']}"
+    elif live.get("invite_link"):
+      link = live["invite_link"]
+  if not link:
+    uname = str(chat_access.get(cid, {}).get("username") or "").strip().lstrip("@")
+    if uname:
+      link = f"https://t.me/{uname}"
+  return web.json_response({"ok": True, "chat_id": cid, "title": title, "link": link})
+
+
+
+
+async def api_admin_receipts(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  items = [
+      {k: v for k, v in item.items() if k != "file_id"}
+      for item in receipts_history[:100]
+  ]
+  return web.json_response({"ok": True, "items": items})
+
+
+async def api_admin_receipt_photo(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  try:
+    rid = int(request.query.get("id") or "0")
+  except ValueError:
+    rid = 0
+  found = next((x for x in receipts_history if int(x.get("id") or 0) == rid), None)
+  if not found or not found.get("file_id"):
+    return web.json_response({"ok": False, "error": "Rasm topilmadi"}, status=404)
+  try:
+    tg_file = await bot.get_file(found["file_id"])
+    file_url = f"https://api.telegram.org/file/bot{TOKEN}/{tg_file.file_path}"
+    return web.json_response({"ok": True, "image_url": file_url})
+  except Exception as exc:
+    return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+
+async def api_admin_receipts_disable(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  data = await request.json()
+  rid = int(data.get("id") or 0)
+  cid = int(data.get("chat_id") or 0)
+  if cid != 0:
+    existing = chat_access.get(cid, {"title": "", "username": "", "in_group": True})
+    existing["active"] = False
+    existing["expires_at"] = None
+    chat_access[cid] = existing
+    await persist_chat_access(cid)
+    try:
+      await bot.send_message(
+          chat_id=cid,
+          text="To'lov qilish bo'yicha ayyorlik ishlatilinib uyg'otilganini bilgan bot yana uyquga ketti!",
+      )
+    except Exception:
+      pass
+  for item in receipts_history:
+    if int(item.get("id") or 0) == rid:
+      item["status"] = "disabled"
+  save_receipts_to_json()
+  if db_pool and rid:
+    try:
+      async with db_pool.acquire() as conn:
+        await conn.execute("UPDATE payment_receipts SET status = 'disabled' WHERE id = $1", rid)
+    except Exception:
+      pass
+  return web.json_response({"ok": True})
+
+
+async def api_admin_receipts_approve(request: web.Request) -> web.Response:
+  ok, uid = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  data = await request.json()
+  rid = int(data.get("id") or 0)
+  cid = int(data.get("chat_id") or 0)
+  buyer_id = int(data.get("buyer_id") or 0)
+  raw_days = data.get("days")
+  if raw_days is None or str(raw_days).strip() == "":
+    days_int = None
+  else:
+    d_val = int(raw_days)
+    days_int = d_val if d_val > 0 else None
+  if cid == 0:
+    return web.json_response({"ok": False, "error": "Invalid chat_id"}, status=400)
+  admin_user = types.User(id=uid, is_bot=False, first_name="Admin")
+  await activate_group_and_notify(cid, days_int, admin_user, buyer_id=buyer_id if buyer_id else None)
+  expiry_text = get_expiry_text(cid)
+  for item in receipts_history:
+    if int(item.get("id") or 0) == rid:
+      item["chat_id"] = cid
+      item["days"] = days_int
+      item["expiry_text"] = expiry_text
+      item["status"] = "approved"
+  save_receipts_to_json()
+  if db_pool and rid:
+    try:
+      async with db_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE payment_receipts SET chat_id = $1, days = $2, expiry_text = $3, status = 'approved' WHERE id = $4",
+            cid, days_int, expiry_text, rid,
+        )
+    except Exception:
+      pass
+  if buyer_id:
+    try:
+      await bot.send_message(
+          chat_id=buyer_id,
+          text=(
+              "🎉 <b>To'lovingiz tasdiqlandi va bot uyg'otildi!</b>\n"
+              f"Guruh ID: <code>{cid}</code>\n"
+              f"Amal qilish muddati: <b>{html.escape(expiry_text)}</b>"
+          ),
+          parse_mode=ParseMode.HTML,
+      )
+    except Exception:
+      pass
+  return web.json_response({"ok": True, "expiry": expiry_text})
+
+
+async def api_admin_group_status(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  try:
+    cid = int(request.query.get("chat_id") or "0")
+  except ValueError:
+    cid = 0
+  if cid == 0:
+    return web.json_response({"ok": False, "error": "Invalid chat_id"}, status=400)
+  active = await is_group_active(cid)
+  return web.json_response({"ok": True, "chat_id": cid, "active": active, "expiry": get_expiry_text(cid)})
+
+
+async def api_admin_ratings_excluded(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  known = _collect_all_known_users()
+  items = [
+      {
+          "user_id": uid,
+          "name": str((known.get(uid) or {}).get("name") or f"Foydalanuvchi ({uid})"),
+      }
+      for uid in sorted(global_excluded_users)
+  ]
+  return web.json_response({"ok": True, "items": items})
+
+
+async def api_admin_ratings_top20(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  totals: dict[tuple[str, str], dict] = {}
+  excluded_keys = _collect_excluded_entity_keys()
+  for gdata in games.values():
+    if not isinstance(gdata, dict):
+      continue
+    scores = gdata.get("scores", {})
+    if not isinstance(scores, dict):
+      continue
+    for uid, info in scores.items():
+      if not isinstance(info, dict):
+        continue
+      try:
+        uid_int = int(uid)
+      except (TypeError, ValueError):
+        continue
+      if uid_int in global_excluded_users:
+        continue
+      ekey = _canonical_entity_key(uid_int, info)
+      if ekey in excluded_keys or ("id", str(uid_int)) in excluded_keys:
+        continue
+      pts = int(float(info.get("score", 0) or 0))
+      if pts <= 0:
+        continue
+      name = str(info.get("name") or "O'yinchi").strip() or "O'yinchi"
+      if ekey not in totals:
+        totals[ekey] = {"name": name, "score": 0}
+      totals[ekey]["score"] += pts
+  top20 = [v for _, v in sorted(totals.items(), key=lambda x: x[1]["score"], reverse=True)[:20]]
+  return web.json_response({"ok": True, "items": top20})
+
+
 async def setup_admin_menu_button() -> None:
   if not ADMIN_ID or not PUBLIC_URL:
     return
@@ -3572,6 +4179,7 @@ async def start_web_server():
   app.router.add_get("/", health_check)
   app.router.add_get("/admin-app", mini_app_page)
   app.router.add_get("/api/admin/overview", api_admin_overview)
+  app.router.add_get("/api/admin/group-link", api_admin_group_link)
   app.router.add_post("/api/admin/activate", api_admin_activate)
   app.router.add_post("/api/admin/sleep", api_admin_sleep)
   app.router.add_post("/api/admin/leave", api_admin_leave)
@@ -3584,6 +4192,13 @@ async def start_web_server():
   app.router.add_get("/api/admin/ratings/check", api_admin_ratings_check)
   app.router.add_post("/api/admin/ratings/exclude", api_admin_ratings_exclude)
   app.router.add_post("/api/admin/ratings/include", api_admin_ratings_include)
+  app.router.add_get("/api/admin/receipts", api_admin_receipts)
+  app.router.add_get("/api/admin/receipt-photo", api_admin_receipt_photo)
+  app.router.add_post("/api/admin/receipts/disable", api_admin_receipts_disable)
+  app.router.add_post("/api/admin/receipts/approve", api_admin_receipts_approve)
+  app.router.add_get("/api/admin/group-status", api_admin_group_status)
+  app.router.add_get("/api/admin/ratings/excluded", api_admin_ratings_excluded)
+  app.router.add_get("/api/admin/ratings/top20", api_admin_ratings_top20)
   runner = web.AppRunner(app)
   await runner.setup()
   port = int(os.getenv("PORT", 8080))
@@ -3599,6 +4214,8 @@ async def main():
   chat_access = await load_access_async()
   global_excluded_users = await load_global_excluded_async()
   blacklisted_chats = await load_blacklist_async()
+  await init_receipts_table()
+  receipts_history[:] = await load_receipts_async()
   await start_web_server()
   await setup_admin_menu_button()
   asyncio.create_task(friday_promo_scheduler())
