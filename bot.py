@@ -3445,17 +3445,28 @@ ADMIN_APP_HTML = """<!doctype html>
     }
 
     async function loadOverview() {
-      const data = await api("/api/admin/overview");
-      if (!data.ok) {
+      try {
+        const res = await fetch("/api/admin/overview", {
+          headers: { "X-Telegram-Init-Data": initData, "Content-Type": "application/json" }
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          document.getElementById("denied").innerHTML =
+            `<h2>⛔ Ruxsat yo'q (${res.status})</h2><p class="muted">${escapeHtml(data.error || "initData tekshiruvdan o'tmadi")}</p>`;
+          document.getElementById("denied").style.display = "block";
+          return;
+        }
+        document.getElementById("app").style.display = "block";
+        document.getElementById("sTotal").textContent = data.stats.total;
+        document.getElementById("sActive").textContent = data.stats.active;
+        document.getElementById("sBlack").textContent = data.stats.blacklisted;
+        GROUPS = data.groups || [];
+        renderGroups();
+      } catch (e) {
+        document.getElementById("denied").innerHTML =
+          `<h2>⚠️ Yuklash xatosi</h2><p class="muted">${escapeHtml(e.message || String(e))}</p>`;
         document.getElementById("denied").style.display = "block";
-        return;
       }
-      document.getElementById("app").style.display = "block";
-      document.getElementById("sTotal").textContent = data.stats.total;
-      document.getElementById("sActive").textContent = data.stats.active;
-      document.getElementById("sBlack").textContent = data.stats.blacklisted;
-      GROUPS = data.groups || [];
-      renderGroups();
     }
 
     function toggleSettings(chat_id) {
