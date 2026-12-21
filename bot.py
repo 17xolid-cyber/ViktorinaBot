@@ -7,10 +7,11 @@ import json
 import os
 import random
 import re
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlparse, urlunparse, urlencode
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, WebAppInfo
 from dotenv import load_dotenv
@@ -341,13 +342,42 @@ def format_question_text(question_text: str) -> str:
   )
 
 
-def _clean_db_url(url: str) -> str:
+def _clean_db_url_and_ssl(url: str) -> tuple[str, str | bool, str]:
   cleaned = url.strip().strip('"').strip("'")
-  cleaned = re.sub(r"([?&])channel_binding=[^&]*(&|$)", r"\1", cleaned)
-  cleaned = cleaned.rstrip("?&")
-  return cleaned
+  parsed = urlparse(cleaned)
+  query_pairs = [
+      (k, v)
+      for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+      if k.lower() not in {"channel_binding", "sslmode"}
+  ]
+  ssl_mode_vals = [
+      v.lower()
+      for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+      if k.lower() == "sslmode"
+  ]
+  host = (parsed.hostname or "").lower()
+  port = parsed.port or 5432
+  host_label = f"{host}:{port}" if host else "unknown"
+
+  use_ssl: str | bool = False
+  if "aivencloud.com" in host or any(
+      m in {"require", "verify-ca", "verify-full"} for m in ssl_mode_vals
+  ):
+    use_ssl = "require"
+
+  new_query = urlencode(query_pairs)
+  dsn = urlunparse(parsed._replace(query=new_query))
+  return dsn, use_ssl, host_label
 
 
+async def _send_with_flood_retry(coro_factory, max_retries: int = 2):
+  for attempt in range(max_retries + 1):
+    try:
+      return await coro_factory()
+    except TelegramRetryAfter as exc:
+      if attempt >= max_retries:
+        raise
+      await asyncio.sleep(float(exc.retry_after) + 0.5)
 
 
 def load_receipts_from_json() -> list[dict]:
@@ -492,18 +522,25 @@ async def load_receipts_async() -> list[dict]:
 
 
 async def init_db(max_retries: int = 5, retry_delay: float = 2.0) -> None:
-  global db_pool
-  if not DATABASE_URL:
+  global db_pool, DATABASE_URL
+  raw_url = (os.getenv("DATABASE_URL") or DATABASE_URL or "").strip()
+  DATABASE_URL = raw_url
+  if not raw_url:
     print("DB WARNING: DATABASE_URL is empty")
     return
   if asyncpg is None:
     print("DB WARNING: asyncpg is not installed")
     return
 
-  dsn = _clean_db_url(DATABASE_URL)
+  dsn, ssl_param, host_label = _clean_db_url_and_ssl(raw_url)
+  print(f"DB TARGET HOST: {host_label} (ssl={bool(ssl_param)})")
+
   for attempt in range(1, max_retries + 1):
     try:
-      db_pool = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=5)
+      pool_kwargs = {"dsn": dsn, "min_size": 1, "max_size": 5}
+      if ssl_param:
+        pool_kwargs["ssl"] = ssl_param
+      db_pool = await asyncpg.create_pool(**pool_kwargs)
       async with db_pool.acquire() as conn:
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS chat_access (
@@ -532,11 +569,11 @@ async def init_db(max_retries: int = 5, retry_delay: float = 2.0) -> None:
                 user_id BIGINT PRIMARY KEY
             );
         """)
-      print(f"DB CONNECTED (attempt {attempt}/{max_retries})")
+      print(f"DB CONNECTED -> {host_label} (attempt {attempt}/{max_retries})")
       return
     except Exception as exc:
       db_pool = None
-      print(f"DB ERROR in init_db (attempt {attempt}/{max_retries}): {exc}")
+      print(f"DB ERROR in init_db [{host_label}] (attempt {attempt}/{max_retries}): {exc}")
       if attempt < max_retries:
         await asyncio.sleep(retry_delay * attempt)
 
@@ -1619,10 +1656,12 @@ async def broadcast_friday_promo() -> tuple[int, int]:
     if info and not info.get("in_group", True):
       continue
     try:
-      await bot.send_message(
-          chat_id=cid,
-          text=FRIDAY_PROMO_TEXT,
-          parse_mode=ParseMode.HTML,
+      await _send_with_flood_retry(
+          lambda cid=cid: bot.send_message(
+              chat_id=cid,
+              text=FRIDAY_PROMO_TEXT,
+              parse_mode=ParseMode.HTML,
+          )
       )
       sent_count += 1
     except Exception:
@@ -1703,13 +1742,17 @@ async def cmd_elon(message: types.Message, command: CommandObject):
 
     try:
       if reply_msg:
-        await bot.copy_message(
-            chat_id=cid,
-            from_chat_id=reply_msg.chat.id,
-            message_id=reply_msg.message_id,
+        await _send_with_flood_retry(
+            lambda cid=cid: bot.copy_message(
+                chat_id=cid,
+                from_chat_id=reply_msg.chat.id,
+                message_id=reply_msg.message_id,
+            )
         )
       else:
-        await bot.send_message(chat_id=cid, text=text_arg)
+        await _send_with_flood_retry(
+            lambda cid=cid: bot.send_message(chat_id=cid, text=text_arg)
+        )
       sent_count += 1
     except Exception:
       failed_count += 1
@@ -3619,7 +3662,7 @@ ADMIN_APP_HTML = """<!doctype html>
           <div class="muted">Tarif: ${escapeHtml(item.tariff_text || "-")} • Muddat: ${escapeHtml(item.expiry_text || "-")} • Holat: ${statusText}</div>
           <div class="two-btns">
             <button class="btn-sec" onclick="openReceiptPhoto(${item.id})">🖼 Chekni ko'rish</button>
-            ${item.chat_id ? `<button class="btn-bad" onclick="disableReceiptGroup(${item.id}, ${item.chat_id})">😴 Uxlatish</button>` : `<button class="btn-ok" onclick="toast('Guruh ID yo\'q')">ID yo'q</button>`}
+            ${item.chat_id ? `<button class="btn-bad" onclick="disableReceiptGroup(${item.id}, ${item.chat_id})">😴 Uxlatish</button>` : `<button class="btn-ok" onclick="toast('Guruh ID yo\\'q')">ID yo'q</button>`}
           </div>
           ${item.chat_id ? `
           <div class="row" style="margin-top:8px;">
