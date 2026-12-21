@@ -525,13 +525,25 @@ async def delete_chat_access_db(chat_id: int) -> None:
     print(f"DB ERROR in delete_chat_access_db: {exc}")
 
 
-async def remove_chat_record(chat_id: int) -> None:
-  chat_access.pop(chat_id, None)
+async def remove_chat_record(chat_id: int, full_delete: bool = False) -> None:
   games.pop(chat_id, None)
   pending_buyers.pop(chat_id, None)
-  save_access_to_json()
   save_state_to_json()
-  await delete_chat_access_db(chat_id)
+  if full_delete:
+    chat_access.pop(chat_id, None)
+    save_access_to_json()
+    await delete_chat_access_db(chat_id)
+  else:
+    existing = chat_access.get(chat_id)
+    if existing:
+      existing["in_group"] = False
+      await persist_chat_access(chat_id)
+    if db_pool:
+      try:
+        async with db_pool.acquire() as conn:
+          await conn.execute("DELETE FROM chat_games WHERE chat_id = $1", chat_id)
+      except Exception as exc:
+        print(f"DB ERROR in remove_chat_record (chat_games): {exc}")
 
 
 async def record_group_seen(
@@ -806,14 +818,16 @@ async def activate_group_and_notify(
     buyer_id: int | None = None,
 ) -> str:
   """Guruhni uyg'otadi, guruhga havolasiz xabar yuboradi va pin qiladi."""
+  existing = chat_access.get(target_cid, {})
+  now_utc = datetime.now(timezone.utc)
   expires_iso = None
   if days is not None and days > 0:
-    exp_dt = datetime.now(timezone.utc) + timedelta(days=days)
+    prev_exp = _parse_iso_dt(existing.get("expires_at")) if existing.get("active") else None
+    base_dt = prev_exp if (prev_exp and prev_exp > now_utc) else now_utc
+    exp_dt = base_dt + timedelta(days=days)
     expires_iso = exp_dt.isoformat()
   else:
     days = None
-
-  existing = chat_access.get(target_cid, {})
   saved_tariff_days = int(days) if days is not None else 0
   chat_access[target_cid] = {
       "active": True,
@@ -1281,7 +1295,7 @@ async def send_notice_and_leave_blacklist(chat_id: int) -> tuple[bool, bool, str
   except Exception as exc:
     leave_err = str(exc)
 
-  await remove_chat_record(chat_id)
+  await remove_chat_record(chat_id, full_delete=True)
   return notice_sent, left_ok, leave_err
 
 
@@ -1614,7 +1628,7 @@ async def cmd_chiq(message: types.Message, command: CommandObject):
   except Exception as exc:
     leave_err = str(exc)
 
-  await remove_chat_record(target_cid)
+  await remove_chat_record(target_cid, full_delete=True)
 
   if left_ok:
     await message.answer(
