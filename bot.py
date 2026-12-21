@@ -1,15 +1,18 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import html
 import json
 import os
 import random
 import re
+from urllib.parse import parse_qsl
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, WebAppInfo
 from dotenv import load_dotenv
 
 try:
@@ -24,6 +27,7 @@ ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else 0
 BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
 CARD_NUMBER = os.getenv("CARD_NUMBER", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+PUBLIC_URL = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -2959,6 +2963,578 @@ async def check_answer(message: types.Message):
       await persist_state(message.chat.id)
 
 
+def verify_telegram_init_data(init_data: str, max_age_seconds: int = 86400) -> dict | None:
+  if not init_data or not TOKEN:
+    return None
+  try:
+    parsed = dict(parse_qsl(init_data, keep_blank_values=True))
+    received_hash = parsed.pop("hash", "")
+    if not received_hash:
+      return None
+    auth_date_raw = parsed.get("auth_date", "")
+    try:
+      auth_date = int(auth_date_raw)
+    except ValueError:
+      return None
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    if max_age_seconds > 0 and (now_ts - auth_date) > max_age_seconds:
+      return None
+    data_check_string = "\n".join(
+        f"{k}={v}" for k, v in sorted(parsed.items())
+    )
+    secret_key = hmac.new(
+        b"WebAppData", TOKEN.encode("utf-8"), hashlib.sha256
+    ).digest()
+    computed_hash = hmac.new(
+        secret_key, data_check_string.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(computed_hash, received_hash):
+      return None
+    user_raw = parsed.get("user", "")
+    if not user_raw:
+      return None
+    user_obj = json.loads(user_raw)
+    if not isinstance(user_obj, dict):
+      return None
+    return user_obj
+  except Exception:
+    return None
+
+
+def _get_init_data_from_request(request: web.Request) -> str:
+  hdr = (request.headers.get("X-Telegram-Init-Data") or "").strip()
+  if hdr:
+    return hdr
+  return (request.query.get("initData") or "").strip()
+
+
+async def _require_admin_request(request: web.Request) -> tuple[bool, int]:
+  if not ADMIN_ID:
+    return False, 0
+  init_data = _get_init_data_from_request(request)
+  user_obj = verify_telegram_init_data(init_data)
+  if not user_obj:
+    return False, 0
+  uid = int(user_obj.get("id") or 0)
+  if uid != ADMIN_ID:
+    return False, uid
+  return True, uid
+
+
+ADMIN_APP_HTML = """<!doctype html>
+<html lang="uz">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Diniy Viktorina — Admin Panel</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --text:#f8fafc; --muted:#94a3b8; --accent:#22c55e; --danger:#ef4444; --warn:#f59e0b; --border:#334155; }
+    * { box-sizing:border-box; font-family:system-ui,-apple-system,sans-serif; }
+    body { margin:0; padding:14px; background:var(--bg); color:var(--text); }
+    h1 { font-size:18px; margin:0 0 12px; }
+    .tabs { display:flex; gap:6px; overflow-x:auto; margin-bottom:12px; }
+    .tab { padding:8px 12px; border:1px solid var(--border); border-radius:10px; background:var(--card); color:var(--text); cursor:pointer; font-size:13px; white-space:nowrap; }
+    .tab.active { background:var(--accent); color:#052e16; border-color:var(--accent); font-weight:700; }
+    .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-bottom:12px; }
+    .stat { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:10px; text-align:center; }
+    .stat .n { font-size:20px; font-weight:700; }
+    .stat .l { font-size:11px; color:var(--muted); }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:10px; }
+    .row { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+    .muted { color:var(--muted); font-size:12px; }
+    input, textarea, select { width:100%; padding:9px 10px; border-radius:10px; border:1px solid var(--border); background:#0b1220; color:var(--text); margin-bottom:8px; font-size:14px; }
+    button { padding:7px 11px; border-radius:9px; border:none; cursor:pointer; font-size:12px; font-weight:600; }
+    .btn-ok { background:var(--accent); color:#052e16; }
+    .btn-warn { background:var(--warn); color:#1f1300; }
+    .btn-bad { background:var(--danger); color:#fff; }
+    .btn-sec { background:#334155; color:#f8fafc; }
+    .badge-on { color:#4ade80; font-weight:700; }
+    .badge-off { color:#f87171; font-weight:700; }
+    #denied { display:none; padding:24px; text-align:center; }
+    #app { display:none; }
+    .toast { position:fixed; bottom:14px; left:14px; right:14px; background:#020617; border:1px solid var(--accent); padding:10px 12px; border-radius:10px; font-size:13px; display:none; z-index:99; }
+  </style>
+</head>
+<body>
+  <div id="denied" class="card">
+    <h2>⛔ Ruxsat yo'q</h2>
+    <p class="muted">Bu panel faqat admin uchun Telegram ichidan ochiladi.</p>
+  </div>
+
+  <div id="app">
+    <div class="row" style="margin-bottom:12px;">
+      <h1 style="margin:0;">🎛 Diniy Viktorina — Admin Panel</h1>
+      <button class="btn-sec" id="restartBtn" onclick="restartPanel()">🔄 Restart</button>
+    </div>
+    <div class="grid">
+      <div class="stat"><div class="n" id="sTotal">-</div><div class="l">Jami guruh</div></div>
+      <div class="stat"><div class="n" id="sActive">-</div><div class="l">Uyg'oq</div></div>
+      <div class="stat"><div class="n" id="sBlack">-</div><div class="l">Qora ro'yxat</div></div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" onclick="showTab('groups',this)">Guruhlar</button>
+      <button class="tab" onclick="showTab('broadcast',this)">E'lon</button>
+      <button class="tab" onclick="showTab('blacklist',this)">Qora ro'yxat</button>
+      <button class="tab" onclick="showTab('ratings',this)">Reyting</button>
+    </div>
+
+    <div id="tab-groups">
+      <input id="searchInput" placeholder="Guruh nomi yoki ID bo'yicha qidirish..." oninput="renderGroups()" />
+      <div id="groupsList"></div>
+    </div>
+
+    <div id="tab-broadcast" style="display:none;">
+      <div class="card">
+        <div class="muted" style="margin-bottom:6px;">Barcha guruhlarga e'lon (/elon)</div>
+        <textarea id="elonText" rows="4" placeholder="E'lon matnini kiriting..."></textarea>
+        <div class="row">
+          <button class="btn-ok" onclick="sendBroadcast()">Hamma guruhga yuborish</button>
+          <button class="btn-warn" onclick="sendFriday()">Juma aksiyasi yuborish</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="muted" style="margin-bottom:6px;">Bitta guruhga e'lon (/guruh_elon)</div>
+        <input id="singleCid" placeholder="-1001234567890" />
+        <textarea id="singleText" rows="3" placeholder="Xabar matni..."></textarea>
+        <button class="btn-sec" onclick="sendSingle()">Guruhga yuborish</button>
+      </div>
+    </div>
+
+    <div id="tab-blacklist" style="display:none;">
+      <div class="card">
+        <div class="row">
+          <input id="blCid" placeholder="-1001234567890" style="margin:0;flex:1;" />
+          <button class="btn-bad" onclick="addBlacklist()">Qo'shish</button>
+        </div>
+      </div>
+      <div id="blacklistList"></div>
+    </div>
+
+    <div id="tab-ratings" style="display:none;">
+      <div class="card">
+        <input id="ratingQuery" placeholder="Ism, @username, ID yoki ball..." />
+        <button class="btn-ok" onclick="checkRating()">Tekshirish</button>
+        <div id="ratingResult" class="muted" style="margin-top:10px;white-space:pre-wrap;"></div>
+      </div>
+      <div class="card">
+        <div class="row">
+          <input id="exclUid" placeholder="User/Kanal ID (umumiydan chiqarish / qaytarish)" style="margin:0;flex:1;" />
+          <button class="btn-bad" onclick="excludeGlobal()">Chiqarish</button>
+          <button class="btn-ok" onclick="includeGlobal()">Qo'shish</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    if (tg) { tg.ready(); tg.expand(); }
+    const initData = tg ? (tg.initData || "") : "";
+    let GROUPS = [];
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      setTimeout(() => el.style.display = "none", 3000);
+    }
+
+    async function api(path, method="GET", body=null) {
+      const opts = { method, headers: { "X-Telegram-Init-Data": initData, "Content-Type": "application/json" } };
+      if (body) opts.body = JSON.stringify(body);
+      const res = await fetch(path, opts);
+      return await res.json();
+    }
+
+    function showTab(name, btn) {
+      ["groups","broadcast","blacklist","ratings"].forEach(t => {
+        document.getElementById("tab-" + t).style.display = (t === name) ? "block" : "none";
+      });
+      document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+      if (btn) btn.classList.add("active");
+      if (name === "groups") loadOverview();
+      if (name === "blacklist") loadBlacklist();
+    }
+
+    async function loadOverview() {
+      const data = await api("/api/admin/overview");
+      if (!data.ok) {
+        document.getElementById("denied").style.display = "block";
+        return;
+      }
+      document.getElementById("app").style.display = "block";
+      document.getElementById("sTotal").textContent = data.stats.total;
+      document.getElementById("sActive").textContent = data.stats.active;
+      document.getElementById("sBlack").textContent = data.stats.blacklisted;
+      GROUPS = data.groups || [];
+      renderGroups();
+    }
+
+    function renderGroups() {
+      const q = (document.getElementById("searchInput").value || "").toLowerCase();
+      const box = document.getElementById("groupsList");
+      const filtered = GROUPS.filter(g => String(g.chat_id).includes(q) || (g.title || "").toLowerCase().includes(q));
+      if (!filtered.length) { box.innerHTML = "<div class='card muted'>Guruh topilmadi.</div>"; return; }
+      box.innerHTML = filtered.map(g => `
+        <div class="card">
+          <div class="row">
+            <div>
+              <b>${escapeHtml(g.title || ("Guruh " + g.chat_id))}</b>
+              <div class="muted">ID: ${g.chat_id} • <span class="${g.active ? 'badge-on' : 'badge-off'}">${g.active ? "Uyg'oq" : "Uxlayabdi"}</span> • ${escapeHtml(g.expiry || "")}</div>
+            </div>
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <button class="btn-ok" onclick="activateGroup(${g.chat_id}, 15)">+15 kun</button>
+            <button class="btn-ok" onclick="activateGroup(${g.chat_id}, 30)">+30 kun</button>
+            <button class="btn-warn" onclick="sleepGroup(${g.chat_id})">Uxlatish</button>
+            <button class="btn-sec" onclick="leaveGroup(${g.chat_id})">Chiqish</button>
+            <button class="btn-bad" onclick="blacklistGroup(${g.chat_id})">Qora ro'yxat</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    }
+
+    async function activateGroup(chat_id, days) {
+      const r = await api("/api/admin/activate", "POST", { chat_id, days });
+      toast(r.ok ? "Faollashtirildi" : (r.error || "Xato"));
+      loadOverview();
+    }
+    async function sleepGroup(chat_id) {
+      const r = await api("/api/admin/sleep", "POST", { chat_id });
+      toast(r.ok ? "Uxlatildi" : (r.error || "Xato"));
+      loadOverview();
+    }
+    async function leaveGroup(chat_id) {
+      const r = await api("/api/admin/leave", "POST", { chat_id });
+      toast(r.ok ? "Chiqildi" : (r.error || "Xato"));
+      loadOverview();
+    }
+    async function blacklistGroup(chat_id) {
+      const r = await api("/api/admin/blacklist/add", "POST", { chat_id });
+      toast(r.ok ? "Qora ro'yxatga qo'shildi" : (r.error || "Xato"));
+      loadOverview();
+    }
+    async function addBlacklist() {
+      const chat_id = Number(document.getElementById("blCid").value);
+      if (!chat_id) return toast("ID kiriting");
+      await blacklistGroup(chat_id);
+      loadBlacklist();
+    }
+    async function loadBlacklist() {
+      const r = await api("/api/admin/blacklist");
+      const box = document.getElementById("blacklistList");
+      const ids = r.items || [];
+      if (!ids.length) { box.innerHTML = "<div class='card muted'>Qora ro'yxat bo'sh.</div>"; return; }
+      box.innerHTML = ids.map(cid => `
+        <div class="card row">
+          <div><b>${cid}</b></div>
+          <button class="btn-ok" onclick="unblacklist(${cid})">Chiqarish</button>
+        </div>
+      `).join("");
+    }
+    async function unblacklist(chat_id) {
+      const r = await api("/api/admin/blacklist/remove", "POST", { chat_id });
+      toast(r.ok ? "Chiqarildi" : (r.error || "Xato"));
+      loadBlacklist();
+      loadOverview();
+    }
+    async function sendBroadcast() {
+      const text = document.getElementById("elonText").value.trim();
+      if (!text) return toast("Matn kiriting");
+      const r = await api("/api/admin/broadcast", "POST", { text });
+      toast(r.ok ? `Yuborildi: ${r.sent}, xato: ${r.failed}` : (r.error || "Xato"));
+    }
+    async function sendFriday() {
+      const r = await api("/api/admin/friday-promo", "POST", {});
+      toast(r.ok ? `Juma e'loni: ${r.sent} ta` : (r.error || "Xato"));
+    }
+    async function sendSingle() {
+      const chat_id = Number(document.getElementById("singleCid").value);
+      const text = document.getElementById("singleText").value.trim();
+      if (!chat_id || !text) return toast("ID va matn kiriting");
+      const r = await api("/api/admin/broadcast-single", "POST", { chat_id, text });
+      toast(r.ok ? "Yuborildi" : (r.error || "Xato"));
+    }
+    async function checkRating() {
+      const q = document.getElementById("ratingQuery").value.trim();
+      const r = await api("/api/admin/ratings/check?q=" + encodeURIComponent(q));
+      document.getElementById("ratingResult").textContent = r.text || "Topilmadi";
+    }
+    async function excludeGlobal() {
+      const user_id = Number(document.getElementById("exclUid").value);
+      if (!user_id) return toast("ID kiriting");
+      const r = await api("/api/admin/ratings/exclude", "POST", { user_id });
+      toast(r.ok ? "Umumiydan chiqarildi" : (r.error || "Xato"));
+    }
+    async function includeGlobal() {
+      const user_id = Number(document.getElementById("exclUid").value);
+      if (!user_id) return toast("ID kiriting");
+      const r = await api("/api/admin/ratings/include", "POST", { user_id });
+      toast(r.ok ? "Umumiyga qo'shildi" : (r.error || "Xato"));
+    }
+
+    async function restartPanel() {
+      const btn = document.getElementById("restartBtn");
+      if (btn) { btn.disabled = true; btn.textContent = "⏳..."; }
+      try {
+        await Promise.all([loadOverview(), loadBlacklist()]);
+        const q = (document.getElementById("ratingQuery").value || "").trim();
+        if (q) await checkRating();
+        toast("Ma'lumotlar yangilandi");
+      } catch (e) {
+        toast("Yangilashda xato");
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "🔄 Restart"; }
+      }
+    }
+
+    loadOverview();
+  </script>
+</body>
+</html>
+"""
+
+
+async def mini_app_page(request: web.Request) -> web.Response:
+  return web.Response(text=ADMIN_APP_HTML, content_type="text/html")
+
+
+async def api_admin_overview(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  known_ids = set(chat_access.keys()) | set(games.keys())
+  if ADMIN_ID:
+    known_ids.discard(ADMIN_ID)
+  group_ids = [cid for cid in sorted(known_ids) if int(cid) < 0]
+  groups = []
+  active_cnt = 0
+  for cid in group_ids:
+    info = chat_access.get(cid, {})
+    active = await is_group_active(cid)
+    if active:
+      active_cnt += 1
+    groups.append({
+        "chat_id": cid,
+        "title": str(info.get("title") or f"Guruh ({cid})"),
+        "username": str(info.get("username") or ""),
+        "active": active,
+        "in_group": bool(info.get("in_group", True)),
+        "expiry": get_expiry_text(cid),
+    })
+  return web.json_response({
+      "ok": True,
+      "stats": {
+          "total": len(group_ids),
+          "active": active_cnt,
+          "blacklisted": len(blacklisted_chats),
+      },
+      "groups": groups,
+  })
+
+
+async def api_admin_activate(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  data = await request.json()
+  cid = int(data.get("chat_id") or 0)
+  days = data.get("days")
+  days_int = int(days) if days is not None and int(days) > 0 else None
+  if cid == 0:
+    return web.json_response({"ok": False, "error": "Invalid chat_id"}, status=400)
+  await activate_group_and_notify(cid, days_int, None)
+  return web.json_response({"ok": True})
+
+
+async def api_admin_sleep(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  data = await request.json()
+  cid = int(data.get("chat_id") or 0)
+  if cid == 0:
+    return web.json_response({"ok": False, "error": "Invalid chat_id"}, status=400)
+  existing = chat_access.get(cid, {"title": "", "username": "", "in_group": True})
+  existing["active"] = False
+  existing["expires_at"] = None
+  chat_access[cid] = existing
+  await persist_chat_access(cid)
+  try:
+    await bot.send_message(
+        chat_id=cid,
+        text="To'lov qilish bo'yicha ayyorlik ishlatilinib uyg'otilganini bilgan bot yana uyquga ketti!",
+    )
+  except Exception:
+    pass
+  return web.json_response({"ok": True})
+
+
+async def api_admin_leave(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  data = await request.json()
+  cid = int(data.get("chat_id") or 0)
+  if cid == 0:
+    return web.json_response({"ok": False, "error": "Invalid chat_id"}, status=400)
+  try:
+    await bot.leave_chat(chat_id=cid)
+  except Exception:
+    pass
+  await remove_chat_record(cid, full_delete=True)
+  return web.json_response({"ok": True})
+
+
+async def api_admin_blacklist_list(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  return web.json_response({"ok": True, "items": sorted(blacklisted_chats)})
+
+
+async def api_admin_blacklist_add(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  data = await request.json()
+  cid = int(data.get("chat_id") or 0)
+  if cid == 0:
+    return web.json_response({"ok": False, "error": "Invalid chat_id"}, status=400)
+  await add_blacklisted_chat(cid)
+  await send_notice_and_leave_blacklist(cid)
+  return web.json_response({"ok": True})
+
+
+async def api_admin_blacklist_remove(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  data = await request.json()
+  cid = int(data.get("chat_id") or 0)
+  if cid == 0:
+    return web.json_response({"ok": False, "error": "Invalid chat_id"}, status=400)
+  await remove_blacklisted_chat(cid)
+  return web.json_response({"ok": True})
+
+
+async def api_admin_broadcast(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  data = await request.json()
+  text = str(data.get("text") or "").strip()
+  if not text:
+    return web.json_response({"ok": False, "error": "Empty text"}, status=400)
+  known_ids = set(chat_access.keys()) | set(games.keys())
+  if ADMIN_ID:
+    known_ids.discard(ADMIN_ID)
+  group_ids = [cid for cid in sorted(known_ids) if int(cid) < 0]
+  sent = 0
+  failed = 0
+  for cid in group_ids:
+    try:
+      await bot.send_message(chat_id=cid, text=text)
+      sent += 1
+    except Exception:
+      failed += 1
+    await asyncio.sleep(0.05)
+  return web.json_response({"ok": True, "sent": sent, "failed": failed})
+
+
+async def api_admin_friday_promo(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  sent, failed = await broadcast_friday_promo()
+  return web.json_response({"ok": True, "sent": sent, "failed": failed})
+
+
+async def api_admin_broadcast_single(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  data = await request.json()
+  cid = int(data.get("chat_id") or 0)
+  text = str(data.get("text") or "").strip()
+  if cid == 0 or not text:
+    return web.json_response({"ok": False, "error": "Invalid data"}, status=400)
+  await bot.send_message(chat_id=cid, text=text)
+  return web.json_response({"ok": True})
+
+
+async def api_admin_ratings_check(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  q = (request.query.get("q") or "").strip().lower()
+  if not q:
+    return web.json_response({"ok": True, "text": "So'rov kiriting."})
+  rows = []
+  total = 0
+  for cid, gdata in games.items():
+    sc = gdata.get("scores", {}) if isinstance(gdata, dict) else {}
+    for uid, info in sc.items():
+      if not isinstance(info, dict):
+        continue
+      name = str(info.get("name") or "")
+      uname = str(info.get("username") or "").lstrip("@")
+      pts = int(info.get("score") or 0)
+      if q in name.lower() or (uname and q in uname.lower()) or q == str(uid):
+        total += pts
+        rows.append(f"{name} ({uid}) — {pts} ball [guruh {cid}]")
+  text = f"Jami: {total} ball\n" + ("\n".join(rows) if rows else "Topilmadi")
+  return web.json_response({"ok": True, "text": text})
+
+
+async def api_admin_ratings_exclude(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  data = await request.json()
+  uid = int(data.get("user_id") or 0)
+  if uid == 0:
+    return web.json_response({"ok": False, "error": "Invalid user_id"}, status=400)
+  await add_global_excluded_user(uid)
+  return web.json_response({"ok": True})
+
+
+async def api_admin_ratings_include(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  data = await request.json()
+  uid = int(data.get("user_id") or 0)
+  if uid == 0:
+    return web.json_response({"ok": False, "error": "Invalid user_id"}, status=400)
+  await remove_global_excluded_user(uid)
+  return web.json_response({"ok": True})
+
+
+async def setup_admin_menu_button() -> None:
+  if not ADMIN_ID or not PUBLIC_URL:
+    return
+  try:
+    await bot.set_chat_menu_button(
+        chat_id=ADMIN_ID,
+        menu_button=MenuButtonWebApp(
+            text="Open",
+            web_app=WebAppInfo(url=f"{PUBLIC_URL}/admin-app"),
+        ),
+    )
+    print(f"ADMIN MENU BUTTON SET for {ADMIN_ID}")
+  except Exception as exc:
+    print(f"ADMIN MENU BUTTON ERROR: {exc}")
+
+
 async def health_check(request):
   return web.Response(text="Bot is running")
 
@@ -2966,6 +3542,20 @@ async def health_check(request):
 async def start_web_server():
   app = web.Application()
   app.router.add_get("/", health_check)
+  app.router.add_get("/admin-app", mini_app_page)
+  app.router.add_get("/api/admin/overview", api_admin_overview)
+  app.router.add_post("/api/admin/activate", api_admin_activate)
+  app.router.add_post("/api/admin/sleep", api_admin_sleep)
+  app.router.add_post("/api/admin/leave", api_admin_leave)
+  app.router.add_get("/api/admin/blacklist", api_admin_blacklist_list)
+  app.router.add_post("/api/admin/blacklist/add", api_admin_blacklist_add)
+  app.router.add_post("/api/admin/blacklist/remove", api_admin_blacklist_remove)
+  app.router.add_post("/api/admin/broadcast", api_admin_broadcast)
+  app.router.add_post("/api/admin/friday-promo", api_admin_friday_promo)
+  app.router.add_post("/api/admin/broadcast-single", api_admin_broadcast_single)
+  app.router.add_get("/api/admin/ratings/check", api_admin_ratings_check)
+  app.router.add_post("/api/admin/ratings/exclude", api_admin_ratings_exclude)
+  app.router.add_post("/api/admin/ratings/include", api_admin_ratings_include)
   runner = web.AppRunner(app)
   await runner.setup()
   port = int(os.getenv("PORT", 8080))
@@ -2982,6 +3572,7 @@ async def main():
   global_excluded_users = await load_global_excluded_async()
   blacklisted_chats = await load_blacklist_async()
   await start_web_server()
+  await setup_admin_menu_button()
   asyncio.create_task(friday_promo_scheduler())
   await bot.delete_webhook(drop_pending_updates=True)
   await dp.start_polling(bot)
