@@ -3249,7 +3249,7 @@ async def _require_admin_request(request: web.Request) -> tuple[bool, int]:
   return True, uid
 
 
-ADMIN_APP_HTML = """<!doctype html>
+ADMIN_APP_HTML = r"""<!doctype html>
 <html lang="uz">
 <head>
   <meta charset="utf-8" />
