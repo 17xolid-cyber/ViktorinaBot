@@ -56,6 +56,9 @@ BLACKLIST_NOTICE_TEXT = (
     "Guruhingiz Diniy Viktorina Bot'ning qora ro'yxatiga kiritildi"
 )
 
+BROADCASTS_FILE = _data_path("broadcasts_history.json")
+TEMP_BROADCASTS_FILE = _data_path("broadcasts_history.tmp")
+
 TASHKENT_TZ = timezone(timedelta(hours=5))
 
 db_pool = None
@@ -68,6 +71,8 @@ pending_buyers = {}
 receipts_history: list[dict] = []
 global_excluded_users: set[int] = set()
 blacklisted_chats: set[int] = set()
+broadcasts_history: list[dict] = []
+broadcast_msg_index: dict[tuple[int, int], tuple[int, int | None]] = {}
 
 TARIFFS = {
     "15d": {"label": "15 kunga", "days": 15, "price": "12 000 so'm", "price_num": 12000, "is_monthly": True},
@@ -378,6 +383,301 @@ async def _send_with_flood_retry(coro_factory, max_retries: int = 2):
       if attempt >= max_retries:
         raise
       await asyncio.sleep(float(exc.retry_after) + 0.5)
+
+
+
+def _rebuild_broadcast_index() -> None:
+  broadcast_msg_index.clear()
+  for b in broadcasts_history:
+    bid = int(b.get("id") or 0)
+    if not bid:
+      continue
+    for t in b.get("targets", []):
+      cid = int(t.get("chat_id") or 0)
+      mid = int(t.get("message_id") or 0)
+      if cid and mid:
+        broadcast_msg_index[(cid, mid)] = (bid, None)
+    for r in b.get("replies", []):
+      cid = int(r.get("chat_id") or 0)
+      mid = int(r.get("message_id") or 0)
+      rid = int(r.get("id") or 0)
+      if cid and mid:
+        broadcast_msg_index[(cid, mid)] = (bid, rid)
+
+
+def load_broadcasts_from_json() -> list[dict]:
+  if not os.path.exists(BROADCASTS_FILE):
+    return []
+  try:
+    with open(BROADCASTS_FILE, "r", encoding="utf-8") as f:
+      raw = json.load(f)
+    return raw if isinstance(raw, list) else []
+  except (json.JSONDecodeError, OSError, ValueError):
+    return []
+
+
+def save_broadcasts_to_json() -> None:
+  try:
+    with open(TEMP_BROADCASTS_FILE, "w", encoding="utf-8") as f:
+      json.dump(broadcasts_history[:100], f, ensure_ascii=False, indent=2)
+      f.flush()
+      os.fsync(f.fileno())
+    os.replace(TEMP_BROADCASTS_FILE, BROADCASTS_FILE)
+  except OSError:
+    pass
+
+
+async def init_broadcasts_tables() -> None:
+  if not db_pool:
+    return
+  try:
+    async with db_pool.acquire() as conn:
+      await conn.execute("""
+          CREATE TABLE IF NOT EXISTS broadcasts (
+              id BIGSERIAL PRIMARY KEY,
+              mode TEXT NOT NULL DEFAULT 'all',
+              preview_text TEXT NOT NULL DEFAULT '',
+              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+      """)
+      await conn.execute("""
+          CREATE TABLE IF NOT EXISTS broadcast_targets (
+              id BIGSERIAL PRIMARY KEY,
+              broadcast_id BIGINT NOT NULL REFERENCES broadcasts(id) ON DELETE CASCADE,
+              chat_id BIGINT NOT NULL,
+              message_id BIGINT NOT NULL,
+              UNIQUE (chat_id, message_id)
+          );
+      """)
+      await conn.execute("""
+          CREATE TABLE IF NOT EXISTS broadcast_replies (
+              id BIGSERIAL PRIMARY KEY,
+              broadcast_id BIGINT NOT NULL REFERENCES broadcasts(id) ON DELETE CASCADE,
+              chat_id BIGINT NOT NULL,
+              message_id BIGINT NOT NULL,
+              reply_to_message_id BIGINT NULL,
+              parent_reply_id BIGINT NULL,
+              user_id BIGINT NOT NULL DEFAULT 0,
+              user_name TEXT NOT NULL DEFAULT '',
+              username TEXT NOT NULL DEFAULT '',
+              text TEXT NOT NULL DEFAULT '',
+              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+      """)
+  except Exception as exc:
+    print(f"DB ERROR in init_broadcasts_tables: {exc}")
+
+
+async def load_broadcasts_async() -> list[dict]:
+  json_items = load_broadcasts_from_json()
+  if not db_pool:
+    _rebuild_broadcast_index()
+    return json_items
+  try:
+    async with db_pool.acquire() as conn:
+      b_rows = await conn.fetch(
+          "SELECT id, mode, preview_text, created_at FROM broadcasts ORDER BY id DESC LIMIT 100"
+      )
+      if not b_rows:
+        _rebuild_broadcast_index()
+        return json_items
+      bids = [int(r["id"]) for r in b_rows]
+      t_rows = await conn.fetch(
+          "SELECT broadcast_id, chat_id, message_id FROM broadcast_targets WHERE broadcast_id = ANY($1::bigint[])",
+          bids,
+      )
+      r_rows = await conn.fetch(
+          """
+          SELECT id, broadcast_id, chat_id, message_id, reply_to_message_id,
+                 parent_reply_id, user_id, user_name, username, text, created_at
+          FROM broadcast_replies
+          WHERE broadcast_id = ANY($1::bigint[])
+          ORDER BY id ASC
+          """,
+          bids,
+      )
+    targets_map: dict[int, list[dict]] = {bid: [] for bid in bids}
+    for t in t_rows:
+      targets_map[int(t["broadcast_id"])].append({
+          "chat_id": int(t["chat_id"]),
+          "message_id": int(t["message_id"]),
+      })
+    replies_map: dict[int, list[dict]] = {bid: [] for bid in bids}
+    for r in r_rows:
+      dt = r["created_at"]
+      replies_map[int(r["broadcast_id"])].append({
+          "id": int(r["id"]),
+          "chat_id": int(r["chat_id"]),
+          "message_id": int(r["message_id"]),
+          "reply_to_message_id": int(r["reply_to_message_id"]) if r["reply_to_message_id"] else None,
+          "parent_reply_id": int(r["parent_reply_id"]) if r["parent_reply_id"] else None,
+          "user_id": int(r["user_id"]),
+          "user_name": str(r["user_name"] or "Foydalanuvchi"),
+          "username": str(r["username"] or ""),
+          "text": str(r["text"] or ""),
+          "created_at": dt.astimezone(TASHKENT_TZ).strftime("%Y-%m-%d %H:%M") if dt else "",
+      })
+    result = []
+    for b in b_rows:
+      bid = int(b["id"])
+      dt = b["created_at"]
+      result.append({
+          "id": bid,
+          "mode": str(b["mode"] or "all"),
+          "preview_text": str(b["preview_text"] or ""),
+          "created_at": dt.astimezone(TASHKENT_TZ).strftime("%Y-%m-%d %H:%M") if dt else "",
+          "targets": targets_map.get(bid, []),
+          "replies": replies_map.get(bid, []),
+      })
+    return result
+  except Exception as exc:
+    print(f"DB ERROR in load_broadcasts_async: {exc}")
+    return json_items
+
+
+async def create_broadcast_record(
+    mode: str,
+    preview_text: str,
+    targets: list[tuple[int, int]],
+) -> int:
+  now_str = datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d %H:%M")
+  bid = int(datetime.now(timezone.utc).timestamp() * 1000)
+  target_dicts = [{"chat_id": int(c), "message_id": int(m)} for c, m in targets]
+
+  if db_pool:
+    try:
+      async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "INSERT INTO broadcasts (mode, preview_text) VALUES ($1, $2) RETURNING id, created_at",
+            mode,
+            preview_text[:500],
+        )
+        if row:
+          bid = int(row["id"])
+          now_str = row["created_at"].astimezone(TASHKENT_TZ).strftime("%Y-%m-%d %H:%M")
+        for c, m in targets:
+          await conn.execute(
+              """
+              INSERT INTO broadcast_targets (broadcast_id, chat_id, message_id)
+              VALUES ($1, $2, $3)
+              ON CONFLICT (chat_id, message_id) DO UPDATE SET broadcast_id = EXCLUDED.broadcast_id
+              """,
+              bid, int(c), int(m),
+          )
+    except Exception as exc:
+      print(f"DB ERROR in create_broadcast_record: {exc}")
+
+  record = {
+      "id": bid,
+      "mode": mode,
+      "preview_text": preview_text[:500],
+      "created_at": now_str,
+      "targets": target_dicts,
+      "replies": [],
+  }
+  broadcasts_history.insert(0, record)
+  del broadcasts_history[100:]
+  save_broadcasts_to_json()
+  _rebuild_broadcast_index()
+  return bid
+
+
+async def capture_broadcast_reply(message: types.Message) -> None:
+  """E'longa yoki uning reply'iga yozilgan xabarlarni (jumladan maxfiy guruhlarda) saqlaydi."""
+  if message.chat.type == "private":
+    return
+  reply_to = message.reply_to_message
+  if not reply_to:
+    return
+
+  parent_key = (int(message.chat.id), int(reply_to.message_id))
+  matched = broadcast_msg_index.get(parent_key)
+  if not matched:
+    return
+
+  bid, parent_reply_id = matched
+  if message.sender_chat and not message.from_user:
+    uid = int(message.sender_chat.id)
+    uname_disp = (message.sender_chat.title or message.sender_chat.username or "Kanal").strip()
+    username = (message.sender_chat.username or "").strip().lstrip("@")
+  else:
+    uid = int(message.from_user.id) if message.from_user else 0
+    uname_disp = get_display_name(message.from_user)
+    username = (message.from_user.username or "").strip().lstrip("@") if message.from_user else ""
+
+  text_val = (message.text or message.caption or "[Media xabar]").strip()
+  now_str = datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d %H:%M")
+  rid = int(datetime.now(timezone.utc).timestamp() * 1000000)
+
+  if db_pool:
+    try:
+      async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO broadcast_replies
+                (broadcast_id, chat_id, message_id, reply_to_message_id, parent_reply_id,
+                 user_id, user_name, username, text)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            RETURNING id, created_at
+            """,
+            bid,
+            int(message.chat.id),
+            int(message.message_id),
+            int(reply_to.message_id),
+            parent_reply_id,
+            uid,
+            uname_disp,
+            username,
+            text_val[:1000],
+        )
+        if row:
+          rid = int(row["id"])
+          now_str = row["created_at"].astimezone(TASHKENT_TZ).strftime("%Y-%m-%d %H:%M")
+    except Exception as exc:
+      print(f"DB ERROR in capture_broadcast_reply: {exc}")
+
+  reply_item = {
+      "id": rid,
+      "chat_id": int(message.chat.id),
+      "message_id": int(message.message_id),
+      "reply_to_message_id": int(reply_to.message_id),
+      "parent_reply_id": parent_reply_id,
+      "user_id": uid,
+      "user_name": uname_disp,
+      "username": username,
+      "text": text_val[:1000],
+      "created_at": now_str,
+  }
+
+  for b in broadcasts_history:
+    if int(b.get("id") or 0) == bid:
+      b.setdefault("replies", []).append(reply_item)
+      break
+
+  broadcast_msg_index[(int(message.chat.id), int(message.message_id))] = (bid, rid)
+  save_broadcasts_to_json()
+
+
+def build_reply_tree(replies: list[dict]) -> list[dict]:
+  by_id: dict[int, dict] = {}
+  roots: list[dict] = []
+  for r in replies:
+    node = dict(r)
+    node["group_title"] = str(
+        chat_access.get(int(r.get("chat_id") or 0), {}).get("title")
+        or f"Guruh ({r.get('chat_id')})"
+    )
+    node["children"] = []
+    by_id[int(node["id"])] = node
+
+  for r in replies:
+    node = by_id[int(r["id"])]
+    pid = r.get("parent_reply_id")
+    if pid and int(pid) in by_id:
+      by_id[int(pid)]["children"].append(node)
+    else:
+      roots.append(node)
+  return roots
 
 
 def load_receipts_from_json() -> list[dict]:
@@ -1651,12 +1951,13 @@ async def broadcast_friday_promo() -> tuple[int, int]:
 
   sent_count = 0
   failed_count = 0
+  targets: list[tuple[int, int]] = []
   for cid in group_ids:
     info = chat_access.get(cid, {})
     if info and not info.get("in_group", True):
       continue
     try:
-      await _send_with_flood_retry(
+      sent_msg = await _send_with_flood_retry(
           lambda cid=cid: bot.send_message(
               chat_id=cid,
               text=FRIDAY_PROMO_TEXT,
@@ -1664,9 +1965,13 @@ async def broadcast_friday_promo() -> tuple[int, int]:
           )
       )
       sent_count += 1
+      if sent_msg:
+        targets.append((cid, int(sent_msg.message_id)))
     except Exception:
       failed_count += 1
     await asyncio.sleep(0.05)
+  if targets:
+    await create_broadcast_record("friday", "Juma aksiyasi e'loni", targets)
   return sent_count, failed_count
 
 
@@ -1734,6 +2039,7 @@ async def cmd_elon(message: types.Message, command: CommandObject):
   sent_count = 0
   skipped_not_admin = 0
   failed_count = 0
+  targets: list[tuple[int, int]] = []
 
   for cid in group_ids:
     if not await _bot_is_group_admin(cid):
@@ -1742,24 +2048,30 @@ async def cmd_elon(message: types.Message, command: CommandObject):
 
     try:
       if reply_msg:
-        await _send_with_flood_retry(
+        copied = await _send_with_flood_retry(
             lambda cid=cid: bot.copy_message(
                 chat_id=cid,
                 from_chat_id=reply_msg.chat.id,
                 message_id=reply_msg.message_id,
             )
         )
+        if copied and getattr(copied, "message_id", None):
+          targets.append((cid, int(copied.message_id)))
       else:
-        await _send_with_flood_retry(
+        sent_msg = await _send_with_flood_retry(
             lambda cid=cid: bot.send_message(chat_id=cid, text=text_arg)
         )
+        if sent_msg:
+          targets.append((cid, int(sent_msg.message_id)))
       sent_count += 1
     except Exception:
       failed_count += 1
     await asyncio.sleep(0.05)
 
+  preview = (reply_msg.text or reply_msg.caption or "[Media e'lon]") if reply_msg else text_arg
+  bid = await create_broadcast_record("all", preview, targets) if targets else 0
   await message.answer(
-      "📢 <b>E'lon tarqatish yakunlandi:</b>\n\n"
+      f"📢 <b>E'lon #{bid} tarqatish yakunlandi:</b>\n\n"
       f"• Yuborildi: <b>{sent_count} ta guruhga</b>\n"
       f"• Bot admin emas: <b>{skipped_not_admin} ta guruh</b>\n"
       f"• Yuborilmadi (xato): <b>{failed_count} ta guruh</b>",
@@ -1804,16 +2116,21 @@ async def cmd_guruh_elon(message: types.Message, command: CommandObject):
     return
 
   try:
+    msg_id = 0
     if reply_msg:
-      await bot.copy_message(
+      copied = await bot.copy_message(
           chat_id=target_cid,
           from_chat_id=reply_msg.chat.id,
           message_id=reply_msg.message_id,
       )
+      msg_id = int(getattr(copied, "message_id", 0) or 0)
     else:
-      await bot.send_message(chat_id=target_cid, text=text_arg)
+      sent_msg = await bot.send_message(chat_id=target_cid, text=text_arg)
+      msg_id = int(sent_msg.message_id)
+    preview = (reply_msg.text or reply_msg.caption or "[Media e'lon]") if reply_msg else text_arg
+    bid = await create_broadcast_record("single", preview, [(target_cid, msg_id)] if msg_id else [])
     await message.answer(
-        f"✅ E'lon faqat <code>{target_cid}</code> guruhiga yuborildi.",
+        f"✅ E'lon #{bid} faqat <code>{target_cid}</code> guruhiga yuborildi.",
         parse_mode=ParseMode.HTML,
     )
   except Exception as exc:
@@ -3079,11 +3396,15 @@ async def handle_payment_photo(message: types.Message):
 
 @dp.message()
 async def check_answer(message: types.Message):
+  if message.chat.type != "private":
+    await record_group_seen(message.chat, in_group=True)
+    if message.reply_to_message:
+      await capture_broadcast_reply(message)
+
   if not message.text or message.text.startswith("/"):
     return
 
   if message.chat.type != "private":
-    await record_group_seen(message.chat, in_group=True)
     if not await is_group_active(message.chat.id):
       return
 
@@ -3922,6 +4243,47 @@ async def api_admin_blacklist_remove(request: web.Request) -> web.Response:
   return web.json_response({"ok": True})
 
 
+async def api_admin_broadcasts_list(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  items = [
+      {
+          "id": int(b.get("id") or 0),
+          "mode": str(b.get("mode") or "all"),
+          "preview_text": str(b.get("preview_text") or ""),
+          "created_at": str(b.get("created_at") or ""),
+          "targets_count": len(b.get("targets") or []),
+          "replies_count": len(b.get("replies") or []),
+      }
+      for b in broadcasts_history[:50]
+  ]
+  return web.json_response({"ok": True, "items": items})
+
+
+async def api_admin_broadcast_replies(request: web.Request) -> web.Response:
+  ok, _ = await _require_admin_request(request)
+  if not ok:
+    return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+  try:
+    bid = int(request.match_info.get("id") or "0")
+  except ValueError:
+    bid = 0
+  found = next((b for b in broadcasts_history if int(b.get("id") or 0) == bid), None)
+  if not found:
+    return web.json_response({"ok": False, "error": "Not found"}, status=404)
+  tree = build_reply_tree(found.get("replies") or [])
+  return web.json_response({
+      "ok": True,
+      "broadcast": {
+          "id": bid,
+          "preview_text": found.get("preview_text", ""),
+          "created_at": found.get("created_at", ""),
+      },
+      "tree": tree,
+  })
+
+
 async def api_admin_broadcast(request: web.Request) -> web.Response:
   ok, _ = await _require_admin_request(request)
   if not ok:
@@ -3936,14 +4298,17 @@ async def api_admin_broadcast(request: web.Request) -> web.Response:
   group_ids = [cid for cid in sorted(known_ids) if int(cid) < 0]
   sent = 0
   failed = 0
+  targets: list[tuple[int, int]] = []
   for cid in group_ids:
     try:
-      await bot.send_message(chat_id=cid, text=text)
+      msg = await bot.send_message(chat_id=cid, text=text)
       sent += 1
+      targets.append((cid, int(msg.message_id)))
     except Exception:
       failed += 1
     await asyncio.sleep(0.05)
-  return web.json_response({"ok": True, "sent": sent, "failed": failed})
+  bid = await create_broadcast_record("all", text, targets) if targets else 0
+  return web.json_response({"ok": True, "broadcast_id": bid, "sent": sent, "failed": failed})
 
 
 async def api_admin_friday_promo(request: web.Request) -> web.Response:
@@ -3963,8 +4328,9 @@ async def api_admin_broadcast_single(request: web.Request) -> web.Response:
   text = str(data.get("text") or "").strip()
   if cid == 0 or not text:
     return web.json_response({"ok": False, "error": "Invalid data"}, status=400)
-  await bot.send_message(chat_id=cid, text=text)
-  return web.json_response({"ok": True})
+  msg = await bot.send_message(chat_id=cid, text=text)
+  bid = await create_broadcast_record("single", text, [(cid, int(msg.message_id))])
+  return web.json_response({"ok": True, "broadcast_id": bid})
 
 
 async def api_admin_ratings_check(request: web.Request) -> web.Response:
@@ -4256,6 +4622,8 @@ async def start_web_server():
   app.router.add_get("/api/admin/blacklist", api_admin_blacklist_list)
   app.router.add_post("/api/admin/blacklist/add", api_admin_blacklist_add)
   app.router.add_post("/api/admin/blacklist/remove", api_admin_blacklist_remove)
+  app.router.add_get("/api/admin/broadcasts", api_admin_broadcasts_list)
+  app.router.add_get("/api/admin/broadcasts/{id}/replies", api_admin_broadcast_replies)
   app.router.add_post("/api/admin/broadcast", api_admin_broadcast)
   app.router.add_post("/api/admin/friday-promo", api_admin_friday_promo)
   app.router.add_post("/api/admin/broadcast-single", api_admin_broadcast_single)
@@ -4286,6 +4654,9 @@ async def main():
   blacklisted_chats = await load_blacklist_async()
   await init_receipts_table()
   receipts_history[:] = await load_receipts_async()
+  await init_broadcasts_tables()
+  broadcasts_history[:] = await load_broadcasts_async()
+  _rebuild_broadcast_index()
   await start_web_server()
   await setup_admin_menu_button()
   asyncio.create_task(friday_promo_scheduler())
