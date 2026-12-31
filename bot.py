@@ -2009,6 +2009,77 @@ async def cmd_juma_elon(message: types.Message):
   )
 
 
+@dp.message(Command("elon_hammaga"), F.chat.type == "private")
+async def cmd_elon_hammaga(message: types.Message, command: CommandObject):
+  """Faqat ADMIN_ID uchun: bot mavjud bo'lgan barcha guruhlarga (admin bo'lmasa ham) e'lon yuboradi."""
+  if not ADMIN_ID or not message.from_user or message.from_user.id != ADMIN_ID:
+    return
+
+  reply_msg = message.reply_to_message
+  text_arg = (command.args or "").strip()
+
+  if not reply_msg and not text_arg:
+    await message.answer(
+        "📢 <b>Hamma guruhga e'lon yuborish qoidasi:</b>\n\n"
+        "• Matn bilan: <code>/elon_hammaga E'lon matni</code>\n"
+        "• Yoki xabar/rasm/videoga <b>reply</b> qilib: <code>/elon_hammaga</code>",
+        parse_mode=ParseMode.HTML,
+    )
+    return
+
+  known_ids = set(chat_access.keys()) | set(games.keys())
+  if ADMIN_ID:
+    known_ids.discard(ADMIN_ID)
+  group_ids = [cid for cid in sorted(known_ids) if int(cid) < 0]
+
+  if not group_ids:
+    await message.answer("Hozircha bazada hech qanday guruh topilmadi.")
+    return
+
+  sent_count = 0
+  skipped_left = 0
+  failed_count = 0
+  targets: list[tuple[int, int]] = []
+
+  for cid in group_ids:
+    info = chat_access.get(cid, {})
+    if info and not info.get("in_group", True):
+      skipped_left += 1
+      continue
+
+    try:
+      if reply_msg:
+        copied = await _send_with_flood_retry(
+            lambda cid=cid: bot.copy_message(
+                chat_id=cid,
+                from_chat_id=reply_msg.chat.id,
+                message_id=reply_msg.message_id,
+            )
+        )
+        if copied and getattr(copied, "message_id", None):
+          targets.append((cid, int(copied.message_id)))
+      else:
+        sent_msg = await _send_with_flood_retry(
+            lambda cid=cid: bot.send_message(chat_id=cid, text=text_arg)
+        )
+        if sent_msg:
+          targets.append((cid, int(sent_msg.message_id)))
+      sent_count += 1
+    except Exception:
+      failed_count += 1
+    await asyncio.sleep(0.05)
+
+  preview = (reply_msg.text or reply_msg.caption or "[Media e'lon]") if reply_msg else text_arg
+  bid = await create_broadcast_record("all_force", preview, targets) if targets else 0
+  await message.answer(
+      f"📢 <b>Hamma guruhga e'lon #{bid} yakunlandi:</b>\n\n"
+      f"• Yuborildi: <b>{sent_count} ta guruhga</b>\n"
+      f"• Chiqib ketilgan: <b>{skipped_left} ta guruh</b>\n"
+      f"• Yuborilmadi (xato): <b>{failed_count} ta guruh</b>",
+      parse_mode=ParseMode.HTML,
+  )
+
+
 @dp.message(Command("elon"), F.chat.type == "private")
 async def cmd_elon(message: types.Message, command: CommandObject):
   """Faqat ADMIN_ID uchun: bot admin bo'lgan guruhlarga e'lon yuboradi."""
@@ -2075,6 +2146,161 @@ async def cmd_elon(message: types.Message, command: CommandObject):
       f"• Yuborildi: <b>{sent_count} ta guruhga</b>\n"
       f"• Bot admin emas: <b>{skipped_not_admin} ta guruh</b>\n"
       f"• Yuborilmadi (xato): <b>{failed_count} ta guruh</b>",
+      parse_mode=ParseMode.HTML,
+  )
+
+
+@dp.message(Command("elon_qada"), F.chat.type == "private")
+async def cmd_elon_qada(message: types.Message, command: CommandObject):
+  """Faqat ADMIN_ID uchun: e'lon yuboradi va har bir guruhda o'sha xabarni qadaydi (pin)."""
+  if not ADMIN_ID or not message.from_user or message.from_user.id != ADMIN_ID:
+    return
+
+  reply_msg = message.reply_to_message
+  text_arg = (command.args or "").strip()
+
+  if not reply_msg and not text_arg:
+    await message.answer(
+        "📌 <b>Qadaladigan e'lon yuborish qoidasi:</b>\n\n"
+        "• Matn bilan: <code>/elon_qada E'lon matni</code>\n"
+        "• Yoki xabar/rasm/videoga <b>reply</b> qilib: <code>/elon_qada</code>",
+        parse_mode=ParseMode.HTML,
+    )
+    return
+
+  known_ids = set(chat_access.keys()) | set(games.keys())
+  if ADMIN_ID:
+    known_ids.discard(ADMIN_ID)
+  group_ids = [cid for cid in sorted(known_ids) if int(cid) < 0]
+
+  if not group_ids:
+    await message.answer("Hozircha bazada hech qanday guruh topilmadi.")
+    return
+
+  sent_count = 0
+  pinned_count = 0
+  skipped_left = 0
+  failed_count = 0
+  targets: list[tuple[int, int]] = []
+
+  for cid in group_ids:
+    info = chat_access.get(cid, {})
+    if info and not info.get("in_group", True):
+      skipped_left += 1
+      continue
+
+    try:
+      msg_id = 0
+      if reply_msg:
+        copied = await _send_with_flood_retry(
+            lambda cid=cid: bot.copy_message(
+                chat_id=cid,
+                from_chat_id=reply_msg.chat.id,
+                message_id=reply_msg.message_id,
+            )
+        )
+        msg_id = int(getattr(copied, "message_id", 0) or 0)
+      else:
+        sent_msg = await _send_with_flood_retry(
+            lambda cid=cid: bot.send_message(chat_id=cid, text=text_arg)
+        )
+        msg_id = int(getattr(sent_msg, "message_id", 0) or 0)
+
+      if msg_id:
+        targets.append((cid, msg_id))
+        sent_count += 1
+        try:
+          await bot.pin_chat_message(
+              chat_id=cid,
+              message_id=msg_id,
+              disable_notification=True,
+          )
+          pinned_count += 1
+        except Exception:
+          pass
+    except Exception:
+      failed_count += 1
+    await asyncio.sleep(0.05)
+
+  preview = (reply_msg.text or reply_msg.caption or "[Media e'lon]") if reply_msg else text_arg
+  bid = await create_broadcast_record("pinned", preview, targets) if targets else 0
+  await message.answer(
+      f"📌 <b>Qadaladigan e'lon #{bid} yakunlandi:</b>\n\n"
+      f"• Yuborildi: <b>{sent_count} ta guruhga</b>\n"
+      f"• Qadab qo'yildi (pin): <b>{pinned_count} ta guruhda</b>\n"
+      f"• Chiqib ketilgan: <b>{skipped_left} ta guruh</b>\n"
+      f"• Yuborilmadi (xato): <b>{failed_count} ta guruh</b>",
+      parse_mode=ParseMode.HTML,
+  )
+
+
+@dp.message(Command("elon_ochir"), F.chat.type == "private")
+async def cmd_elon_ochir(message: types.Message, command: CommandObject):
+  """Faqat ADMIN_ID uchun: oxirgi (yoki ko'rsatilgan ID li) e'lon xabarlarini guruhlardan o'chiradi."""
+  if not ADMIN_ID or not message.from_user or message.from_user.id != ADMIN_ID:
+    return
+
+  if not broadcasts_history:
+    await message.answer("O'chirish uchun e'lonlar tarixi bo'sh.")
+    return
+
+  arg = (command.args or "").strip().lstrip("#")
+  target_record = None
+  if arg:
+    try:
+      bid = int(arg)
+      target_record = next(
+          (b for b in broadcasts_history if int(b.get("id") or 0) == bid), None
+      )
+      if not target_record:
+        await message.answer(f"<code>#{bid}</code> raqamli e'lon topilmadi.", parse_mode=ParseMode.HTML)
+        return
+    except ValueError:
+      await message.answer("Foydalanish: <code>/elon_ochir</code> yoki <code>/elon_ochir &lt;id&gt;</code>", parse_mode=ParseMode.HTML)
+      return
+  else:
+    target_record = broadcasts_history[0]
+
+  bid = int(target_record.get("id") or 0)
+  targets = list(target_record.get("targets") or [])
+  if not targets:
+    await message.answer(f"E'lon #{bid} da o'chiriladigan xabarlar topilmadi.", parse_mode=ParseMode.HTML)
+    return
+
+  deleted_count = 0
+  failed_count = 0
+  for t in targets:
+    cid = int(t.get("chat_id") or 0)
+    mid = int(t.get("message_id") or 0)
+    if not cid or not mid:
+      continue
+    try:
+      await bot.unpin_chat_message(chat_id=cid, message_id=mid)
+    except Exception:
+      pass
+    try:
+      await _send_with_flood_retry(
+          lambda cid=cid, mid=mid: bot.delete_message(chat_id=cid, message_id=mid)
+      )
+      deleted_count += 1
+    except Exception:
+      failed_count += 1
+    await asyncio.sleep(0.05)
+
+  target_record["targets"] = []
+  save_broadcasts_to_json()
+  _rebuild_broadcast_index()
+  if db_pool and bid:
+    try:
+      async with db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM broadcast_targets WHERE broadcast_id = $1", bid)
+    except Exception as exc:
+      print(f"DB ERROR in cmd_elon_ochir: {exc}")
+
+  await message.answer(
+      f"🗑 <b>E'lon #{bid} xabarlari o'chirildi:</b>\n\n"
+      f"• O'chirildi: <b>{deleted_count} ta guruhdan</b>\n"
+      f"• O'chirilmadi (xato/huquq): <b>{failed_count} ta guruh</b>",
       parse_mode=ParseMode.HTML,
   )
 
