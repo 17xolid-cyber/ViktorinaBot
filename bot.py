@@ -3608,6 +3608,10 @@ ADMIN_APP_HTML = r"""<!doctype html>
     .modal-actions { display:flex; flex-direction:column; gap:8px; }
     #denied { display:none; padding:24px; text-align:center; }
     #app { display:none; }
+    .reply-node { margin-top:8px; padding:8px 10px; background:#0b1220; border-left:2px solid var(--accent); border-radius:8px; font-size:13px; }
+    .reply-children { margin-left:14px; padding-left:8px; border-left:1px dashed var(--border); }
+    .reply-meta { font-size:11px; color:var(--muted); margin-bottom:4px; }
+    .reply-text { white-space:pre-wrap; word-break:break-word; }
     .toast { position:fixed; bottom:14px; left:14px; right:14px; background:#020617; border:1px solid var(--accent); padding:10px 12px; border-radius:10px; font-size:13px; display:none; z-index:150; }
   </style>
 </head>
@@ -3659,6 +3663,13 @@ ADMIN_APP_HTML = r"""<!doctype html>
         <input id="singleCid" placeholder="-1001234567890" />
         <textarea id="singleText" rows="3" placeholder="Xabar matni..."></textarea>
         <button class="btn-sec" onclick="sendSingle()">Guruhga yuborish</button>
+      </div>
+      <div class="card">
+        <div class="row" style="margin-bottom:8px;">
+          <b>📨 Yuborilgan e'lonlar va reply'lar</b>
+          <button class="btn-sec" onclick="loadBroadcasts()">🔄 Yangilash</button>
+        </div>
+        <div id="broadcastsList" class="muted">Yuklanmoqda...</div>
       </div>
     </div>
 
@@ -3730,6 +3741,17 @@ ADMIN_APP_HTML = r"""<!doctype html>
     </div>
   </div>
 
+  <div class="modal-backdrop" id="repliesModal" onclick="if(event.target===this)closeRepliesModal()">
+    <div class="modal-card" style="max-width:520px;max-height:85vh;overflow-y:auto;">
+      <div class="row">
+        <b id="repliesModalTitle">E'lon javoblari (Reply)</b>
+        <button class="btn-sec" onclick="closeRepliesModal()">✕</button>
+      </div>
+      <div class="muted" id="repliesModalMeta" style="margin-top:4px;"></div>
+      <div id="repliesModalBody" style="margin-top:10px;"></div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
   <script>
@@ -3776,6 +3798,7 @@ ADMIN_APP_HTML = r"""<!doctype html>
       if (btn) btn.classList.add("active");
       if (name === "groups") loadOverview();
       if (name === "receipts") loadReceipts();
+      if (name === "broadcast") loadBroadcasts();
       if (name === "blacklist") loadBlacklist();
     }
 
@@ -3958,10 +3981,12 @@ ADMIN_APP_HTML = r"""<!doctype html>
       if (!text) return toast("Matn kiriting");
       const r = await api("/api/admin/broadcast", "POST", { text });
       toast(r.ok ? `Yuborildi: ${r.sent}, xato: ${r.failed}` : (r.error || "Xato"));
+      if (r.ok) loadBroadcasts();
     }
     async function sendFriday() {
       const r = await api("/api/admin/friday-promo", "POST", {});
       toast(r.ok ? `Juma e'loni: ${r.sent} ta` : (r.error || "Xato"));
+      if (r.ok) loadBroadcasts();
     }
     async function sendSingle() {
       const chat_id = Number(document.getElementById("singleCid").value);
@@ -3969,6 +3994,7 @@ ADMIN_APP_HTML = r"""<!doctype html>
       if (!chat_id || !text) return toast("ID va matn kiriting");
       const r = await api("/api/admin/broadcast-single", "POST", { chat_id, text });
       toast(r.ok ? "Yuborildi" : (r.error || "Xato"));
+      if (r.ok) loadBroadcasts();
     }
     async function checkRating() {
       const q = document.getElementById("ratingQuery").value.trim();
@@ -4097,11 +4123,73 @@ ADMIN_APP_HTML = r"""<!doctype html>
       box.textContent = `Holat: ${r.active ? "Uyg'oq" : "Uxlayabdi"} • Muddat: ${r.expiry}`;
     }
 
+    async function loadBroadcasts() {
+      const box = document.getElementById("broadcastsList");
+      if (!box) return;
+      const r = await api("/api/admin/broadcasts");
+      if (!r || !r.ok) { box.innerHTML = "<div class='muted'>Yuklab bo'lmadi.</div>"; return; }
+      const items = r.items || [];
+      if (!items.length) { box.innerHTML = "<div class='muted'>Hozircha e'lonlar tarixi yo'q.</div>"; return; }
+      const modeLabel = m => m === "friday" ? "Juma" : (m === "single" ? "Bitta guruh" : "Hamma");
+      box.innerHTML = items.map(b => `
+        <div class="card" style="background:#0b1220;margin-bottom:8px;">
+          <div class="row">
+            <b>#${b.id} • ${modeLabel(b.mode)}</b>
+            <span class="muted">${escapeHtml(b.created_at || "")}</span>
+          </div>
+          <div class="muted" style="margin:4px 0;">${escapeHtml((b.preview_text || "").slice(0, 140))}</div>
+          <div class="row">
+            <span class="muted">Guruhlar: ${b.targets_count || 0} ta • Reply: <b>${b.replies_count || 0}</b> ta</span>
+            <button class="btn-ok" onclick="openBroadcastReplies(${b.id})">💬 Javoblar (${b.replies_count || 0})</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function renderReplyTree(nodes) {
+      if (!nodes || !nodes.length) return "<div class='muted'>Hozircha reply yo'q.</div>";
+      return nodes.map(n => {
+        const uname = n.username ? (" @" + n.username) : "";
+        const childrenHtml = (n.children && n.children.length)
+          ? `<div class="reply-children">${renderReplyTree(n.children)}</div>`
+          : "";
+        return `
+          <div class="reply-node">
+            <div class="reply-meta">
+              <b>${escapeHtml(n.user_name || "Foydalanuvchi")}</b>${escapeHtml(uname)} • ${escapeHtml(n.group_title || ("Guruh " + n.chat_id))} • ${escapeHtml(n.created_at || "")}
+            </div>
+            <div class="reply-text">${escapeHtml(n.text || "")}</div>
+            ${childrenHtml}
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function openBroadcastReplies(bid) {
+      document.getElementById("repliesModalTitle").textContent = "E'lon #" + bid + " javoblari";
+      document.getElementById("repliesModalMeta").textContent = "Yuklanmoqda...";
+      document.getElementById("repliesModalBody").innerHTML = "";
+      document.getElementById("repliesModal").style.display = "flex";
+      const r = await api("/api/admin/broadcasts/" + encodeURIComponent(bid) + "/replies");
+      if (!r || !r.ok) {
+        document.getElementById("repliesModalMeta").textContent = "Xato";
+        document.getElementById("repliesModalBody").innerHTML = "<div class='muted'>Ma'lumot olib bo'lmadi.</div>";
+        return;
+      }
+      const b = r.broadcast || {};
+      document.getElementById("repliesModalMeta").textContent = (b.created_at ? b.created_at + " • " : "") + (b.preview_text || "");
+      document.getElementById("repliesModalBody").innerHTML = renderReplyTree(r.tree || []);
+    }
+
+    function closeRepliesModal() {
+      document.getElementById("repliesModal").style.display = "none";
+    }
+
     async function restartPanel() {
       const btn = document.getElementById("restartBtn");
       if (btn) { btn.disabled = true; btn.textContent = "⏳..."; }
       try {
-        await Promise.all([loadOverview(), loadReceipts(), loadBlacklist()]);
+        await Promise.all([loadOverview(), loadReceipts(), loadBroadcasts(), loadBlacklist()]);
         const q = (document.getElementById("ratingQuery").value || "").trim();
         if (q) await checkRating();
         toast("Ma'lumotlar yangilandi");
